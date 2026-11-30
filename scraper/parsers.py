@@ -3,6 +3,20 @@ from datetime import datetime
 from typing import Dict, Optional
 
 
+def normalize_date_str(date_input: str) -> str:
+    """
+    Converts '2026/11/29' or '29/11/2026' into canonical 'YYYY-MM-DD' ('2026-11-29').
+    """
+    cleaned = date_input.strip().replace("/", "-")
+    # Handle DD-MM-YYYY -> YYYY-MM-DD
+    if re.match(r"^\d{2}-\d{2}-\d{4}$", cleaned):
+        dd, mm, yyyy = cleaned.split("-")
+        return f"{yyyy}-{mm}-{dd}"
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", cleaned):
+        return cleaned
+    raise ValueError(f"Invalid date format '{date_input}'. Expected YYYY-MM-DD (e.g. 2026-11-29).")
+
+
 def parse_race_conditions(raw_text: str, venue: str, race_no: int) -> Dict[str, Optional[str]]:
     """
     Splits HKJC race condition banner into discrete columns.
