@@ -78,11 +78,14 @@ class HKJCHtmlFallbackScraper:
 
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
-            # Wait for either odds table or Last Update banner to render
-            page.wait_for_selector("table, text=/Last Update/i", timeout=15000)
-            page.wait_for_timeout(1200)  # allow final odds XHRs to settle
+            # Valid Playwright locator combining table OR "Last Update" text
+            target_locator = page.locator("table").first.or_(
+                page.get_by_text(re.compile(r"Last Update", re.IGNORECASE)).first
+            )
+            target_locator.wait_for(state="visible", timeout=12000)
+            page.wait_for_timeout(1500)
         except Exception as exc:
-            logger.warning("Partial load on %s: %s", url, exc)
+            logger.warning("Partial load or closed pool on %s: %s", url, exc)
 
         html = page.content()
         page.close()
@@ -117,14 +120,13 @@ class HKJCHtmlFallbackScraper:
         odds_rows: List[Dict[str, Any]] = []
         turnover_rows: List[Dict[str, Any]] = []
 
-        # 3. First extract structured pools from intercepted browser GraphQL responses
+        # 3. Extract structured pools from intercepted browser GraphQL responses
         for payload in gql_payloads:
             meetings = payload.get("raceMeetings") or []
             for m in meetings:
                 if m.get("venueCode", "").upper() != venue:
                     continue
 
-                # Update conditions from API if DOM banner was missing
                 races = m.get("races") or []
                 race_info = next((r for r in races if int(r.get("no", -1)) == int(race_no)), None)
                 if race_info and not conditions.get("race_name"):
@@ -135,7 +137,6 @@ class HKJCHtmlFallbackScraper:
                     conditions["course"] = f'"{race_info["course_en"]}" Course' if race_info.get("course_en") else None
                     conditions["going"] = race_info.get("go_en")
 
-                # Parimutuel pools (pmPools)
                 for pool in m.get("pmPools") or []:
                     pool_type = pool.get("oddsType")
                     pool_ts = parse_last_update(pool.get("lastUpdateTime")) or last_update
@@ -170,7 +171,6 @@ class HKJCHtmlFallbackScraper:
                             }
                         )
 
-                # Fixed-odds challenge pools (foPools: JKC / TNC)
                 for pool in m.get("foPools") or []:
                     pool_type = pool.get("oddsType")
                     pool_ts = parse_last_update(pool.get("lastUpdateTime")) or last_update
@@ -192,7 +192,7 @@ class HKJCHtmlFallbackScraper:
                             }
                         )
 
-        # 4. If browser GraphQL interception yielded no rows, parse rendered HTML tables
+        # 4. Fallback to rendered HTML tables if XHR interception returned empty
         if (bet_slug == "turnover" and not turnover_rows) or (bet_slug != "turnover" and not odds_rows):
             tables = soup.find_all("table")
             for idx, table in enumerate(tables):
