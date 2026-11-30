@@ -17,7 +17,6 @@ class HKJCHtmlFallbackScraper:
         self._playwright = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
-        self._logged_gql_schema = False
 
     def __enter__(self):
         self._playwright = sync_playwright().start()
@@ -79,7 +78,6 @@ class HKJCHtmlFallbackScraper:
 
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
-            # .first MUST wrap the entire .or_() union to satisfy Playwright strict mode
             ready_locator = page.locator("table").or_(page.locator("#refreshTime")).first
             ready_locator.wait_for(state="visible", timeout=12000)
             page.wait_for_timeout(1200)
@@ -133,28 +131,4 @@ class HKJCHtmlFallbackScraper:
                 if race_info and not conditions.get("race_name"):
                     conditions["race_name"] = race_info.get("raceName_en")
                     conditions["race_class"] = race_info.get("raceClass_en")
-                    conditions["distance"] = f"{race_info['distance']}m" if race_info.get("distance") else None
-                    conditions["surface"] = race_info.get("track_en")
-                    conditions["course"] = f'"{race_info["course_en"]}" Course' if race_info.get("course_en") else None
-                    conditions["going"] = race_info.get("go_en")
-
-                for pool in m.get("pmPools") or []:
-                    pool_type = pool.get("oddsType")
-                    pool_ts = parse_last_update(pool.get("lastUpdateTime")) or last_update
-                    if pool_ts:
-                        last_update = pool_ts
-
-                    if pool.get("investment") is not None:
-                        turnover_rows.append(
-                            {
-                                **conditions,
-                                "source": "browser_graphql",
-                                "pool_type": pool_type,
-                                "pool_status": pool.get("status"),
-                                "sell_status": pool.get("sellStatus"),
-                                "turnover_hkd": pool.get("investment"),
-                                "last_update": pool_ts,
-                            }
-                        )
-
-                    for node in pool.get("oddsNodes
+                    conditions["distance"] = f"{race_info['distance
