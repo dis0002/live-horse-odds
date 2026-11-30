@@ -1,0 +1,92 @@
+name: Scrape HKJC Racing Odds
+
+on:
+  # 1. Manual trigger from the GitHub Actions tab with custom inputs
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "Race Date (YYYY-MM-DD). Leave blank for today (HKT)."
+        required: false
+        default: ""
+      venue:
+        description: "Venue (ST or HV)"
+        required: true
+        default: "ST"
+        type: choice
+        options:
+          - ST
+          - HV
+      races:
+        description: "Space-separated race numbers (e.g., 1 2 3 4 5 6 7 8 9 10)"
+        required: true
+        default: "1 2 3 4 5 6 7 8 9 10"
+
+  # 2. Scheduled triggers (Times in UTC; HKT is UTC+8)
+  # Runs every Wednesday at 10:30 UTC (18:30 HKT - before Happy Valley night races)
+  # Runs every Sunday at 04:30 UTC (12:30 HKT - before Sha Tin afternoon races)
+  schedule:
+    - cron: "30 10 * * 3"
+    - cron: "30 4 * * 0"
+
+permissions:
+  contents: write # Allows the workflow to commit and push CSV files back to the repo
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium (for HTML fallback)
+        run: playwright install --with-deps chromium
+
+      - name: Run HKJC Scraper
+        run: |
+          # Determine date (use manual input if provided, otherwise today in HKT)
+          if [ -n "${{ github.event.inputs.date }}" ]; then
+            RACE_DATE="${{ github.event.inputs.date }}"
+          else
+            RACE_DATE=$(TZ="Asia/Hong_Kong" date +%Y-%m-%d)
+          fi
+
+          # Determine venue (use manual input if provided, otherwise HV on Wed / ST on Sun)
+          if [ -n "${{ github.event.inputs.venue }}" ]; then
+            VENUE="${{ github.event.inputs.venue }}"
+          else
+            DAY_OF_WEEK=$(TZ="Asia/Hong_Kong" date +%u)
+            if [ "$DAY_OF_WEEK" -eq 3 ]; then
+              VENUE="HV"
+            else
+              VENUE="ST"
+            fi
+          fi
+
+          RACES="${{ github.event.inputs.races || '1 2 3 4 5 6 7 8 9 10' }}"
+
+          echo "Scraping Date: $RACE_DATE | Venue: $VENUE | Races: $RACES"
+          python main.py --date "$RACE_DATE" --venue "$VENUE" --races $RACES --out data
+
+      - name: Commit and push scraped CSVs
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add data/
+          if git diff --staged --quiet; then
+            echo "No new CSV data to commit."
+          else
+            git commit -m "chore: update HKJC odds data ($(TZ='Asia/Hong_Kong' date +'%Y-%m-%d %H:%M HKT'))"
+            git push
+          fi
