@@ -17,6 +17,7 @@ class HKJCHtmlFallbackScraper:
         self._playwright = None
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
+        self._logged_gql_schema = False
 
     def __enter__(self):
         self._playwright = sync_playwright().start()
@@ -78,14 +79,12 @@ class HKJCHtmlFallbackScraper:
 
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
-            # Valid Playwright locator combining table OR "Last Update" text
-            target_locator = page.locator("table").first.or_(
-                page.get_by_text(re.compile(r"Last Update", re.IGNORECASE)).first
-            )
-            target_locator.wait_for(state="visible", timeout=12000)
-            page.wait_for_timeout(1500)
+            # .first MUST wrap the entire .or_() union to satisfy Playwright strict mode
+            ready_locator = page.locator("table").or_(page.locator("#refreshTime")).first
+            ready_locator.wait_for(state="visible", timeout=12000)
+            page.wait_for_timeout(1200)
         except Exception as exc:
-            logger.warning("Partial load or closed pool on %s: %s", url, exc)
+            logger.warning("Page load timeout on %s: %s", url, exc)
 
         html = page.content()
         page.close()
@@ -104,8 +103,10 @@ class HKJCHtmlFallbackScraper:
         soup = BeautifulSoup(html, "html.parser")
         full_text = soup.get_text(" ", strip=True)
 
-        # 1. Extract "Last Update: DD/MM/YYYY HH:MM"
-        last_update = parse_last_update(full_text)
+        # 1. Extract "Last Update: DD/MM/YYYY HH:MM" directly from #refreshTime or full text
+        refresh_el = soup.find(id="refreshTime")
+        refresh_text = refresh_el.get_text(" ", strip=True) if refresh_el else full_text
+        last_update = parse_last_update(refresh_text) or parse_last_update(full_text)
 
         # 2. Extract race conditions banner
         banner_match = re.search(
@@ -156,84 +157,4 @@ class HKJCHtmlFallbackScraper:
                             }
                         )
 
-                    for node in pool.get("oddsNodes") or []:
-                        odds_rows.append(
-                            {
-                                **conditions,
-                                "source": "browser_graphql",
-                                "bet_page": bet_slug,
-                                "pool_type": pool_type,
-                                "combination": str(node.get("combString", "")),
-                                "odds": node.get("oddsValue"),
-                                "hot_favourite": node.get("hotFavourite"),
-                                "odds_drop": node.get("oddsDropValue"),
-                                "last_update": pool_ts,
-                            }
-                        )
-
-                for pool in m.get("foPools") or []:
-                    pool_type = pool.get("oddsType")
-                    pool_ts = parse_last_update(pool.get("lastUpdateTime")) or last_update
-                    if pool_ts:
-                        last_update = pool_ts
-
-                    for node in pool.get("oddsNodes") or []:
-                        odds_rows.append(
-                            {
-                                **conditions,
-                                "source": "browser_graphql",
-                                "bet_page": bet_slug,
-                                "pool_type": pool_type,
-                                "combination": str(node.get("combString", "")),
-                                "participant_name": node.get("name_en"),
-                                "odds": node.get("oddsValue"),
-                                "hot_favourite": node.get("hotFavourite"),
-                                "last_update": pool_ts,
-                            }
-                        )
-
-        # 4. Fallback to rendered HTML tables if XHR interception returned empty
-        if (bet_slug == "turnover" and not turnover_rows) or (bet_slug != "turnover" and not odds_rows):
-            tables = soup.find_all("table")
-            for idx, table in enumerate(tables):
-                headers = [th.get_text(" ", strip=True) for th in table.find_all("th")]
-                for tr in table.find_all("tr"):
-                    cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-                    if not cells or cells == headers:
-                        continue
-
-                    if bet_slug == "turnover":
-                        if len(cells) >= 2 and re.search(r"\d", cells[-1]):
-                            amount_clean = re.sub(r"[^\d.]", "", cells[-1])
-                            turnover_rows.append(
-                                {
-                                    **conditions,
-                                    "source": "html_dom",
-                                    "pool_type": cells[0],
-                                    "turnover_hkd": float(amount_clean) if amount_clean else None,
-                                    "last_update": last_update,
-                                }
-                            )
-                    else:
-                        row_record: Dict[str, Any] = {
-                            **conditions,
-                            "source": "html_dom",
-                            "bet_page": bet_slug,
-                            "table_index": idx,
-                            "last_update": last_update,
-                        }
-                        if headers and len(headers) == len(cells):
-                            for h, val in zip(headers, cells):
-                                col_key = re.sub(r"\W+", "_", h.lower()).strip("_") or f"col_{len(row_record)}"
-                                row_record[col_key] = val
-                        else:
-                            for c_i, val in enumerate(cells):
-                                row_record[f"col_{c_i}"] = val
-                        odds_rows.append(row_record)
-
-        return {
-            "conditions": conditions,
-            "last_update": last_update,
-            "odds": odds_rows,
-            "turnover": turnover_rows,
-        }
+                    for node in pool.get("oddsNodes
