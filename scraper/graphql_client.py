@@ -13,16 +13,13 @@ from .parsers import parse_last_update, parse_race_conditions
 
 logger = logging.getLogger(__name__)
 
-# Whitelisted HKJC GraphQL query covering both pmPools (Parimutuel) and foPools (JKC/TNC)
-RACING_ODDS_QUERY = """
+PM_ODDS_QUERY = """
 query racing($date: String, $venueCode: String, $raceNo: Int, $oddsTypes: [OddsType]) {
   raceMeetings(date: $date, venueCode: $venueCode) {
     id
     date
     venueCode
-    meetingType
     races(raceNo: $raceNo) {
-      id
       no
       postTime
       raceName_en
@@ -32,11 +29,9 @@ query racing($date: String, $venueCode: String, $raceNo: Int, $oddsTypes: [OddsT
       track_en
       course_en
       runners {
-        id
         no
         name_en
         barrierDrawNumber
-        handicapWeight
         jockey {
           code
           name_en
@@ -55,17 +50,32 @@ query racing($date: String, $venueCode: String, $raceNo: Int, $oddsTypes: [OddsT
       sellStatus
       lastUpdateTime
       investment
-      mergedPoolId
       oddsNodes {
         combString
         oddsValue
         hotFavourite
         oddsDropValue
-        bankerOdds {
-          combString
-          oddsValue
-        }
       }
+    }
+  }
+}
+"""
+
+FO_ODDS_QUERY = """
+query racing($date: String, $venueCode: String, $oddsTypes: [OddsType]) {
+  raceMeetings(date: $date, venueCode: $venueCode) {
+    id
+    date
+    venueCode
+    races {
+      no
+      postTime
+      raceName_en
+      distance
+      raceClass_en
+      go_en
+      track_en
+      course_en
     }
     foPools(oddsTypes: $oddsTypes) {
       id
@@ -73,13 +83,11 @@ query racing($date: String, $venueCode: String, $raceNo: Int, $oddsTypes: [OddsT
       status
       sellStatus
       lastUpdateTime
-      instNo
       oddsNodes {
         combString
         name_en
         oddsValue
         hotFavourite
-        oddsDropValue
         scratched
       }
     }
@@ -113,20 +121,30 @@ class HKJCGraphQLClient:
 
         self.session.headers["Referer"] = f"https://bet.hkjc.com/en/racing/{bet_slug}/{date_str}/{venue}/{race_no}"
 
+        is_fixed_odds = bet_slug in FIXED_ODDS_POOL_MAP
+        query_str = FO_ODDS_QUERY if is_fixed_odds else PM_ODDS_QUERY
+        variables: Dict[str, Any] = {
+            "date": date_str,
+            "venueCode": venue,
+            "oddsTypes": odds_types,
+        }
+        if not is_fixed_odds:
+            variables["raceNo"] = int(race_no)
+
         payload = {
             "operationName": "racing",
-            "query": RACING_ODDS_QUERY,
-            "variables": {
-                "date": date_str,
-                "venueCode": venue,
-                "raceNo": int(race_no),
-                "oddsTypes": odds_types,
-            },
+            "query": query_str,
+            "variables": variables,
         }
 
         try:
             resp = self.session.post(GRAPHQL_ENDPOINT, json=payload, timeout=self.timeout)
-            resp.raise_for_status()
+            if resp.status_code != 200:
+                logger.warning(
+                    "GraphQL HTTP %s for %s %s R%s (%s): %s",
+                    resp.status_code, date_str, venue, race_no, bet_slug, resp.text[:200]
+                )
+                return None
             body = resp.json()
         except Exception as exc:
             logger.warning("GraphQL HTTP/JSON failure for %s %s R%s (%s): %s", date_str, venue, race_no, bet_slug, exc)
@@ -180,25 +198,13 @@ class HKJCGraphQLClient:
         conditions = parse_race_conditions(synthesized_banner, venue, race_no)
         conditions["race_date"] = date_str
 
-        # Build lookups for horses, jockeys, and trainers
         runner_map = {}
-        jockey_code_map = {}
-        trainer_code_map = {}
-
         for r in race_info.get("runners") or []:
             jockey_obj = r.get("jockey") or {}
             trainer_obj = r.get("trainer") or {}
-
-            if jockey_obj.get("code"):
-                jockey_code_map[jockey_obj["code"]] = jockey_obj.get("name_en")
-            if trainer_obj.get("code"):
-                trainer_code_map[trainer_obj["code"]] = trainer_obj.get("name_en")
-
             runner_map[str(r["no"])] = {
-                "horse_no": r.get("no"),
                 "horse_name": r.get("name_en"),
                 "draw": r.get("barrierDrawNumber"),
-                "weight": r.get("handicapWeight"),
                 "jockey": jockey_obj.get("name_en"),
                 "trainer": trainer_obj.get("name_en"),
                 "scratched": r.get("scratched", False),
@@ -208,10 +214,7 @@ class HKJCGraphQLClient:
         turnover_rows: List[Dict[str, Any]] = []
         latest_update_ts: Optional[str] = None
 
-        is_fixed_odds_challenge = bet_slug in FIXED_ODDS_POOL_MAP
-
-        # 1. Handle Fixed-Odds Challenge Pools (JKC / TNC)
-        if is_fixed_odds_challenge:
+        if bet_slug in FIXED_ODDS_POOL_MAP:
             fo_pools = meeting.get("foPools") or []
             if not fo_pools:
                 return None
@@ -223,17 +226,14 @@ class HKJCGraphQLClient:
                     latest_update_ts = pool_update
 
                 for node in pool.get("oddsNodes") or []:
-                    code = str(node.get("combString", ""))
-                    participant_name = node.get("name_en") or (
-                        jockey_code_map.get(code) if pool_type == "JKC" else trainer_code_map.get(code)
-                    )
+                    participant_name = node.get("name_en")
                     odds_rows.append(
                         {
                             **conditions,
                             "source": "graphql",
                             "bet_page": bet_slug,
                             "pool_type": pool_type,
-                            "combination": code,
+                            "combination": str(node.get("combString", "")),
                             "participant_name": participant_name,
                             "horse_name": None,
                             "draw": None,
@@ -242,12 +242,10 @@ class HKJCGraphQLClient:
                             "scratched": node.get("scratched", False),
                             "odds": node.get("oddsValue"),
                             "hot_favourite": node.get("hotFavourite"),
-                            "odds_drop": node.get("oddsDropValue"),
+                            "odds_drop": None,
                             "last_update": pool_update,
                         }
                     )
-
-        # 2. Handle Standard Parimutuel Pools (WP, WPQ, TRI, TCE, etc. & Turnover)
         else:
             pools = meeting.get("pmPools") or []
             if not pools:
