@@ -54,12 +54,12 @@ class HKJCHtmlFallbackScraper:
         date_str = normalize_date_str(date_str)
         venue = venue.upper()
         if venue not in LOCAL_VENUES:
-            raise ValueError(f"Non-local venue '{venue}' excluded. Only {LOCAL_VENUES} are supported.")
+            raise ValueError("Non-local venue excluded. Only ST and HV are supported.")
 
         if self._context is None:
-            raise RuntimeError("HKJCHtmlFallbackScraper must be used inside a 'with' context manager.")
+            raise RuntimeError("HKJCHtmlFallbackScraper must be used inside a with block.")
 
-        url = f"{BASE_WEB_URL}/{bet_slug}/{date_str}/{venue}/{race_no}"
+        url = "%s/%s/%s/%s/%s" % (BASE_WEB_URL, bet_slug, date_str, venue, race_no)
         logger.info("Browser scraping (XHR + DOM): %s", url)
 
         captured_gql_payloads: List[Dict[str, Any]] = []
@@ -129,6 +129,112 @@ class HKJCHtmlFallbackScraper:
                 races = m.get("races") or []
                 race_info = next((r for r in races if int(r.get("no", -1)) == int(race_no)), None)
                 if race_info and not conditions.get("race_name"):
+                    dist_val = race_info.get("distance")
+                    course_val = race_info.get("course_en")
                     conditions["race_name"] = race_info.get("raceName_en")
                     conditions["race_class"] = race_info.get("raceClass_en")
-                    conditions["distance"] = f"{race_info['distance
+                    conditions["distance"] = (str(dist_val) + "m") if dist_val else None
+                    conditions["surface"] = race_info.get("track_en")
+                    conditions["course"] = ('"' + str(course_val) + '" Course') if course_val else None
+                    conditions["going"] = race_info.get("go_en")
+
+                for pool in m.get("pmPools") or []:
+                    pool_type = pool.get("oddsType")
+                    pool_ts = parse_last_update(pool.get("lastUpdateTime")) or last_update
+                    if pool_ts:
+                        last_update = pool_ts
+
+                    if pool.get("investment") is not None:
+                        turnover_rows.append(
+                            {
+                                **conditions,
+                                "source": "browser_graphql",
+                                "pool_type": pool_type,
+                                "pool_status": pool.get("status"),
+                                "sell_status": pool.get("sellStatus"),
+                                "turnover_hkd": pool.get("investment"),
+                                "last_update": pool_ts,
+                            }
+                        )
+
+                    for node in pool.get("oddsNodes") or []:
+                        odds_rows.append(
+                            {
+                                **conditions,
+                                "source": "browser_graphql",
+                                "bet_page": bet_slug,
+                                "pool_type": pool_type,
+                                "combination": str(node.get("combString", "")),
+                                "odds": node.get("oddsValue"),
+                                "hot_favourite": node.get("hotFavourite"),
+                                "odds_drop": node.get("oddsDropValue"),
+                                "last_update": pool_ts,
+                            }
+                        )
+
+                for pool in m.get("foPools") or []:
+                    pool_type = pool.get("oddsType")
+                    pool_ts = parse_last_update(pool.get("lastUpdateTime")) or last_update
+                    if pool_ts:
+                        last_update = pool_ts
+
+                    for node in pool.get("oddsNodes") or []:
+                        odds_rows.append(
+                            {
+                                **conditions,
+                                "source": "browser_graphql",
+                                "bet_page": bet_slug,
+                                "pool_type": pool_type,
+                                "combination": str(node.get("combString", "")),
+                                "participant_name": node.get("name_en"),
+                                "odds": node.get("oddsValue"),
+                                "hot_favourite": node.get("hotFavourite"),
+                                "last_update": pool_ts,
+                            }
+                        )
+
+        # 4. Fallback to rendered HTML tables (handles rc-odds-table, folist, rc-inv-table, etc.)
+        if (bet_slug == "turnover" and not turnover_rows) or (bet_slug != "turnover" and not odds_rows):
+            tables = soup.find_all("table")
+            for idx, table in enumerate(tables):
+                headers = [th.get_text(" ", strip=True) for th in table.find_all("th")]
+                for tr in table.find_all("tr"):
+                    cells = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+                    if not cells or cells == headers:
+                        continue
+
+                    if bet_slug == "turnover":
+                        if len(cells) >= 2 and re.search(r"\d", cells[-1]):
+                            amount_clean = re.sub(r"[^\d.]", "", cells[-1])
+                            turnover_rows.append(
+                                {
+                                    **conditions,
+                                    "source": "html_dom",
+                                    "pool_type": cells[0],
+                                    "turnover_hkd": float(amount_clean) if amount_clean else None,
+                                    "last_update": last_update,
+                                }
+                            )
+                    else:
+                        row_record: Dict[str, Any] = {
+                            **conditions,
+                            "source": "html_dom",
+                            "bet_page": bet_slug,
+                            "table_index": idx,
+                            "last_update": last_update,
+                        }
+                        if headers and len(headers) == len(cells):
+                            for h, val in zip(headers, cells):
+                                col_key = re.sub(r"\W+", "_", h.lower()).strip("_") or ("col_" + str(len(row_record)))
+                                row_record[col_key] = val
+                        else:
+                            for c_i, val in enumerate(cells):
+                                row_record["col_" + str(c_i)] = val
+                        odds_rows.append(row_record)
+
+        return {
+            "conditions": conditions,
+            "last_update": last_update,
+            "odds": odds_rows,
+            "turnover": turnover_rows,
+        }
