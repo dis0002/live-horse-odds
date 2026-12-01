@@ -82,7 +82,6 @@ class HKJCOddsSnapshotScraper:
         self.odds_csv = odds_csv
         self.turnover_csv = turnover_csv
         self.base_url = "https://bet.hkjc.com/en/racing"
-        self.graphql_url = "https://info.cld.hkjc.com/graphql/base/v1/"
 
     @staticmethod
     def _now_hkt_str():
@@ -150,136 +149,82 @@ class HKJCOddsSnapshotScraper:
             return True
         return pool_norm.lower() in CORE_TARGET_POOLS
 
-    def _build_official_pm_query(self, pm_odds_types):
+    @staticmethod
+    def _inject_all_pools_into_native_query(native_query, pm_odds_types):
+        """
+        在瀏覽器自身發出的原生 GraphQL Query 中，無縫注入完整 pmPools(oddsTypes:[...]) { oddsNodes { combString oddsValue } }，
+        完全保留原有的 operationName、variables、片段與驗證標頭，100% 通過 RBAC 與 Schema 驗證。
+        """
         pm_enum_str = " ".join(pm_odds_types)
-        return f"""
-        query raceMeetings($date: String, $venueCode: String) {{
-          activeMeetings: raceMeetings {{
-            id
-            venueCode
-            date
-            status
-          }}
-          raceMeetings(date: $date, venueCode: $venueCode) {{
-            id
-            status
-            venueCode
-            date
-            totalNumberOfRace
-            currentNumberOfRace
-            dateOfWeek
-            meetingType
-            totalInvestment
-            races {{
-              id
-              no
-              status
-              raceName_en
-              postTime
-              distance
-              wageringFieldSize
-              go_en
-              raceClass_en
-              raceTrack {{
-                description_en
-              }}
-              raceCourse {{
-                description_en
-                displayCode
-              }}
-              runners {{
-                id
-                no
-                status
-                name_en
-                winOdds
-              }}
-            }}
-            poolInvs: pmPools(oddsTypes: [WIN PLA QIN QPL CWA CWB CWC IWN FCT TCE TRI FF QTT DBL TBL DT TT SixUP]) {{
-              id
-              leg {{
-                number
-                races
-              }}
-              status
-              sellStatus
-              oddsType
-              investment
-              mergedPoolId
-              lastUpdateTime
-            }}
-            pmOdds: pmPools(oddsTypes: [{pm_enum_str}]) {{
-              id
-              leg {{
-                number
-                races
-              }}
-              status
-              oddsType
-              lastUpdateTime
-              oddsNodes {{
-                combString
-                oddsValue
-              }}
-            }}
-            jkcInstNo: foPools(oddsTypes: [JKC], filters: ["top"]) {{
-              instNo
-            }}
-            tncInstNo: foPools(oddsTypes: [TNC], filters: ["top"]) {{
-              instNo
-            }}
-          }}
-        }}
-        """
-
-    def _browser_fetch_graphql(self, page, endpoint_url, captured_headers, query, variables, operation_name="raceMeetings"):
-        """
-        直接在 bet.hkjc.com 瀏覽器頁面內執行原生 window.fetch，
-        完整保留真實瀏覽器發出的自訂驗證 Header，100% 通過 RBAC 驗證。
-        """
-        safe_headers = {"content-type": "application/json", "accept": "application/json"}
-        for k, v in (captured_headers or {}).items():
-            kl = k.lower()
-            if kl not in ("host", "content-length", "connection", "origin", "referer", "user-agent", "cookie", "accept-encoding"):
-                safe_headers[k] = v
-
-        body_obj = {
-            "operationName": operation_name,
-            "query": query,
-            "variables": variables
-        }
-
-        res = page.evaluate(
-            """async ({ url, headers, body }) => {
-                try {
-                    const resp = await fetch(url, {
-                        method: "POST",
-                        headers: headers,
-                        body: JSON.stringify(body),
-                        credentials: "omit"
-                    });
-                    const text = await resp.text();
-                    return { status: resp.status, text: text };
-                } catch (err) {
-                    return { status: 0, text: String(err) };
-                }
-            }""",
-            {"url": endpoint_url, "headers": safe_headers, "body": body_obj}
+        extra_block = (
+            f" pmOddsBatch:pmPools(oddsTypes:[{pm_enum_str}])"
+            f"{{id leg{{number races}}status oddsType lastUpdateTime oddsNodes{{combString oddsValue}}}}"
         )
-        return res.get("status", 0), res.get("text", "")
+        # 插入在 raceMeetings(date:$date venueCode:$venueCode){...} 內部的 poolInvs:pmPools 之前
+        if "poolInvs:pmPools" in native_query:
+            return native_query.replace("poolInvs:pmPools", extra_block.strip() + " poolInvs:pmPools", 1)
+        return native_query
+
+    def _visit_with_query_injection(self, page, url, pm_odds_types, wait_ms=2200):
+        """
+        透過 page.route 攔截頁面自身發出的 GraphQL 請求，注入全彩池查詢字段後直接放行，
+        並側錄完整回傳的 JSON 回應。
+        """
+        captured_jsons = []
+
+        def handle_route(route):
+            req = route.request
+            if req.method == "POST" and "graphql" in req.url.lower():
+                try:
+                    post_data = req.post_data
+                    if post_data:
+                        payload = json.loads(post_data)
+                        q_str = payload.get("query") or ""
+                        if "raceMeetings" in q_str and "pmOddsBatch" not in q_str:
+                            payload["query"] = self._inject_all_pools_into_native_query(q_str, pm_odds_types)
+                            route.continue_(post_data=json.dumps(payload))
+                            return
+                except Exception:
+                    pass
+            route.continue_()
+
+        def on_response(resp):
+            try:
+                if resp.status == 200 and "graphql" in resp.url.lower():
+                    data = resp.json()
+                    if data:
+                        captured_jsons.append(data)
+            except Exception:
+                pass
+
+        page.route("**/graphql/**", handle_route)
+        page.on("response", on_response)
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            page.wait_for_timeout(wait_ms)
+            body_text = re.sub(r"\s+", " ", page.inner_text("body")).strip()
+        finally:
+            page.remove_listener("response", on_response)
+            page.unroute("**/graphql/**", handle_route)
+
+        return captured_jsons, body_text
 
     def _parse_official_graphql_data(
-        self, payload, iso_date, venue, pool_mode="CORE", target_race_nos=None
+        self, json_list, iso_date, venue, pool_mode="CORE", target_race_nos=None
     ):
         dt_obj = datetime.strptime(iso_date, "%Y-%m-%d")
         now_ts = self._now_hkt_str()
         fallback_short_ts = self._now_hk_short_ts()
 
-        meetings = (payload.get("data") or {}).get("raceMeetings") or []
         target_meeting = None
-        for m in meetings:
-            if str(m.get("venueCode") or "").upper() == venue:
-                target_meeting = m
+        for payload in json_list:
+            meetings = ((payload.get("data") or {}).get("raceMeetings")) or []
+            if isinstance(meetings, list):
+                for m in meetings:
+                    if isinstance(m, dict) and str(m.get("venueCode") or "").upper() == venue and m.get("races"):
+                        target_meeting = m
+                        break
+            if target_meeting:
                 break
 
         if not target_meeting:
@@ -297,7 +242,7 @@ class HKJCOddsSnapshotScraper:
                     if str(r_item).isdigit():
                         race_upd_map[int(r_item)] = upd_str
 
-        for pm in (target_meeting.get("pmOdds") or []):
+        for pm in (target_meeting.get("pmOddsBatch") or []):
             upd_str = self._format_iso_to_hk_ts(pm.get("lastUpdateTime"))
             if upd_str:
                 global_latest_upd = upd_str
@@ -396,10 +341,22 @@ class HKJCOddsSnapshotScraper:
                 "scraped_at_hkt": now_ts
             })
 
-        for pm in (target_meeting.get("pmOdds") or []):
+        # 解析注入批次取得的所有平分彩池賠率 (pmOddsBatch + 頁面原有的 pmPools)
+        all_pm_lists = list(target_meeting.get("pmOddsBatch") or []) + list(target_meeting.get("pmPools") or [])
+        for payload in json_list:
+            sub_meetings = ((payload.get("data") or {}).get("raceMeetings")) or []
+            if isinstance(sub_meetings, list):
+                for sm in sub_meetings:
+                    if isinstance(sm, dict) and str(sm.get("venueCode") or "").upper() == venue:
+                        all_pm_lists.extend(sm.get("pmPools") or [])
+
+        seen_odds_keys = set()
+        for pm in all_pm_lists:
+            if not isinstance(pm, dict):
+                continue
             p_type_raw = str(pm.get("oddsType") or "").strip().upper()
             p_norm = self._norm_pool_name(p_type_raw, p_type_raw.lower())
-            if not self._is_pool_allowed(p_norm, pool_mode):
+            if not p_norm or not self._is_pool_allowed(p_norm, pool_mode):
                 continue
 
             leg_races = (pm.get("leg") or {}).get("races") or []
@@ -415,21 +372,26 @@ class HKJCOddsSnapshotScraper:
             )
 
             for node in (pm.get("oddsNodes") or []):
+                if not isinstance(node, dict):
+                    continue
                 comb = str(node.get("combString") or "").strip().replace(",", "-")
                 ov = self._unwrap_scalar(node.get("oddsValue"))
                 if comb and ov:
-                    odds_rows.append({
-                        "race_id": race_id,
-                        "race_date": iso_date,
-                        "venue": venue,
-                        "race_no": use_r,
-                        "pool": p_norm,
-                        "combination": comb,
-                        "odds_or_value": ov,
-                        "source_type": "BATCH_GRAPHQL",
-                        "last_update": upd_str,
-                        "scraped_at_hkt": now_ts
-                    })
+                    dedup_k = (race_id, p_norm, comb)
+                    if dedup_k not in seen_odds_keys:
+                        seen_odds_keys.add(dedup_k)
+                        odds_rows.append({
+                            "race_id": race_id,
+                            "race_date": iso_date,
+                            "venue": venue,
+                            "race_no": use_r,
+                            "pool": p_norm,
+                            "combination": comb,
+                            "odds_or_value": ov,
+                            "source_type": "BATCH_GRAPHQL",
+                            "last_update": upd_str,
+                            "scraped_at_hkt": now_ts
+                        })
 
         return available_races, conditions, odds_rows, turnover_rows
 
@@ -439,7 +401,7 @@ class HKJCOddsSnapshotScraper:
 
         def on_resp(resp):
             try:
-                if resp.status == 200 and ("graphql" in resp.url.lower() or "json" in resp.headers.get("content-type", "").lower()):
+                if resp.status == 200 and "graphql" in resp.url.lower():
                     data = resp.json()
                     if data:
                         sniffed_jsons.append(data)
@@ -554,7 +516,6 @@ class HKJCOddsSnapshotScraper:
             mode = "CORE"
 
         pm_list = CORE_PM_ODDS_TYPES if mode == "CORE" else ALL_PM_ODDS_TYPES
-        official_query = self._build_official_pm_query(pm_list)
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless)
@@ -563,53 +524,38 @@ class HKJCOddsSnapshotScraper:
             )
             page = context.new_page()
 
-            # 側錄頁面初始化時真實發出的 GraphQL URL 與授權 Headers（繞過 RBAC 403）
-            captured_gql_url = self.graphql_url
-            captured_gql_headers = {}
-
-            def on_gql_req(req):
-                nonlocal captured_gql_url, captured_gql_headers
-                if "graphql" in req.url.lower() and req.method == "POST":
-                    captured_gql_url = req.url
-                    if req.headers:
-                        captured_gql_headers = dict(req.headers)
-
-            page.on("request", on_gql_req)
-            try:
-                page.goto(f"{self.base_url}/wp/{iso_date}/{v_override or 'HV'}/1", wait_until="domcontentloaded", timeout=25000)
-                page.wait_for_timeout(1800)
-            finally:
-                page.remove_listener("request", on_gql_req)
-
             venue = v_override
-            payload_data = None
+            captured_jsons = []
 
             candidates = [venue] if venue else ["ST", "HV"]
             for cand in candidates:
-                print(f"[單次 GraphQL 全彩池查詢] 正在查詢 {iso_date} [{cand}] (模式: {mode})...")
-                status, raw_body = self._browser_fetch_graphql(
-                    page, captured_gql_url, captured_gql_headers, official_query, {"date": iso_date, "venueCode": cand}
+                print(f"[原生路由注入批次查詢] 正在載入並攔截 {iso_date} [{cand}] (模式: {mode})...")
+                jsons, body_txt = self._visit_with_query_injection(
+                    page, f"{self.base_url}/wp/{iso_date}/{cand}/1", pm_list, wait_ms=2200
                 )
-                if status == 200:
-                    parsed = json.loads(raw_body)
-                    if "errors" in parsed and not parsed.get("data"):
-                        print(f"[GraphQL 錯誤明細] {parsed['errors'][0].get('message', '')[:250]}")
-                        continue
-                    meetings = (parsed.get("data") or {}).get("raceMeetings") or []
-                    if any(str(m.get("venueCode") or "").upper() == cand for m in meetings):
-                        venue = cand
-                        payload_data = parsed
+                has_meeting = False
+                for payload in jsons:
+                    meetings = ((payload.get("data") or {}).get("raceMeetings")) or []
+                    if isinstance(meetings, list):
+                        for m in meetings:
+                            if isinstance(m, dict) and str(m.get("venueCode") or "").upper() == cand and m.get("races"):
+                                has_meeting = True
+                                break
+                    if has_meeting:
                         break
-                else:
-                    print(f"[GraphQL HTTP {status}] {raw_body[:250]}")
 
-            if not venue or not payload_data:
+                if has_meeting or ("RACE 1" in body_txt.upper() and ("WIN" in body_txt.upper() or "PLACE" in body_txt.upper()) and "NO RACE" not in body_txt.upper()):
+                    venue = cand
+                    captured_jsons = jsons
+                    break
+
+            if not venue:
                 print(f"[提示] {iso_date} 並非本地賽馬日 (無 ST 或 HV 賽事)，跳過擷取。")
                 browser.close()
                 return
 
             available_races, all_conditions, all_odds, all_turnovers = self._parse_official_graphql_data(
-                payload_data, iso_date, venue, pool_mode=mode, target_race_nos=target_race_nos
+                captured_jsons, iso_date, venue, pool_mode=mode, target_race_nos=target_race_nos
             )
 
             first_r = target_race_nos[0] if target_race_nos else (available_races[0] if available_races else 1)
