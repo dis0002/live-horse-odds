@@ -2,7 +2,7 @@ name: HKJC All-Pool Odds & Turnover Snapshot
 
 on:
   schedule:
-    # 香港時間 (UTC+8) 賽馬日自動快照排程：
+    # 香港時間 (UTC+8) 賽馬日自動快照排程 (預設執行 CORE 核心彩池模式)：
     # 1. 逢星期三夜賽：HKT 19:00 (UTC 11:00) 開賽初盤 + HKT 22:45 (UTC 14:45) 尾場終盤
     - cron: '0 11 * * 3'
     - cron: '45 14 * * 3'
@@ -12,6 +12,14 @@ on:
 
   workflow_dispatch:
     inputs:
+      pool_mode:
+        description: '彩池擷取範圍 (CORE=僅抓 pla,qin,qpl,tritop,tcetop,fct,fftop,qtttop,jkc,tnc | ALL=全部彩池)'
+        required: false
+        default: 'CORE'
+        type: choice
+        options:
+          - CORE
+          - ALL
       race_date:
         description: '賽馬日期 (YYYY-MM-DD 或 YYYY/MM/DD，留空自動使用香港今日日期)'
         required: false
@@ -77,10 +85,14 @@ jobs:
           if [ -z "$DISPLAY_VENUE" ]; then
             DISPLAY_VENUE="AUTO"
           fi
+          DISPLAY_MODE="${{ github.event.inputs.pool_mode }}"
+          if [ -z "$DISPLAY_MODE" ]; then
+            DISPLAY_MODE="CORE"
+          fi
 
-          echo "### 📸 HKJC 全彩池賠率與投注額快照報告 (${DISPLAY_DATE} | ${DISPLAY_VENUE})" >> $GITHUB_STEP_SUMMARY
+          echo "### 📸 HKJC 彩池賠率與投注額快照報告 (${DISPLAY_DATE} | ${DISPLAY_VENUE} | 模式: ${DISPLAY_MODE})" >> $GITHUB_STEP_SUMMARY
           echo '```text' >> $GITHUB_STEP_SUMMARY
-          python -u hkjc_odds_snapshot_scraper.py "${{ github.event.inputs.race_date }}" "$DISPLAY_VENUE" "${{ github.event.inputs.race_nos }}" \vert{} tee -a $GITHUB_STEP_SUMMARY
+          python -u hkjc_odds_snapshot_scraper.py "${{ github.event.inputs.race_date }}" "$DISPLAY_VENUE" "${{ github.event.inputs.race_nos }}" "$DISPLAY_MODE" | tee -a $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
 
           echo "### 📊 快照資料庫累計規模" >> $GITHUB_STEP_SUMMARY
@@ -102,7 +114,7 @@ jobs:
           done
           if ! git diff --staged --quiet; then
             git pull --rebase origin main || true
-            git commit -m "Snapshot HKJC all-pool odds, conditions & turnover"
+            git commit -m "Snapshot HKJC odds (${{ github.event.inputs.pool_mode || 'CORE' }}), conditions & turnover"
             git push
           else
             echo "無新增快照資料，無需提交。"
