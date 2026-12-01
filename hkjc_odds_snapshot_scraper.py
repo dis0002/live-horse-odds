@@ -151,9 +151,6 @@ class HKJCOddsSnapshotScraper:
         return pool_norm.lower() in CORE_TARGET_POOLS
 
     def _build_official_pm_query(self, pm_odds_types):
-        """
-        完全使用已驗證通過的官方 raceMeetings Schema 欄位（不含會引發 400 的未知子欄位）
-        """
         pm_enum_str = " ".join(pm_odds_types)
         return f"""
         query raceMeetings($date: String, $venueCode: String) {{
@@ -235,26 +232,41 @@ class HKJCOddsSnapshotScraper:
         }}
         """
 
-    def _post_graphql(self, page, query, variables, operation_name="raceMeetings"):
-        try:
-            resp = page.context.request.post(
-                self.graphql_url,
-                headers={
-                    "content-type": "application/json",
-                    "accept": "application/json",
-                    "origin": "https://bet.hkjc.com",
-                    "referer": "https://bet.hkjc.com/"
-                },
-                data={
-                    "operationName": operation_name,
-                    "query": query,
-                    "variables": variables
-                },
-                timeout=20000
-            )
-            return resp.status, resp.text()
-        except Exception as e:
-            return 0, str(e)
+    def _browser_fetch_graphql(self, page, endpoint_url, captured_headers, query, variables, operation_name="raceMeetings"):
+        """
+        直接在 bet.hkjc.com 瀏覽器頁面內執行原生 window.fetch，
+        完整保留真實瀏覽器發出的自訂驗證 Header，100% 通過 RBAC 驗證。
+        """
+        safe_headers = {"content-type": "application/json", "accept": "application/json"}
+        for k, v in (captured_headers or {}).items():
+            kl = k.lower()
+            if kl not in ("host", "content-length", "connection", "origin", "referer", "user-agent", "cookie", "accept-encoding"):
+                safe_headers[k] = v
+
+        body_obj = {
+            "operationName": operation_name,
+            "query": query,
+            "variables": variables
+        }
+
+        res = page.evaluate(
+            """async ({ url, headers, body }) => {
+                try {
+                    const resp = await fetch(url, {
+                        method: "POST",
+                        headers: headers,
+                        body: JSON.stringify(body),
+                        credentials: "omit"
+                    });
+                    const text = await resp.text();
+                    return { status: resp.status, text: text };
+                } catch (err) {
+                    return { status: 0, text: String(err) };
+                }
+            }""",
+            {"url": endpoint_url, "headers": safe_headers, "body": body_obj}
+        )
+        return res.get("status", 0), res.get("text", "")
 
     def _parse_official_graphql_data(
         self, payload, iso_date, venue, pool_mode="CORE", target_race_nos=None
@@ -422,10 +434,6 @@ class HKJCOddsSnapshotScraper:
         return available_races, conditions, odds_rows, turnover_rows
 
     def _fetch_jkc_tnc_via_sniffer_or_html(self, page, iso_date, venue, first_r, sp_pool, default_upd):
-        """
-        造訪 JKC / TNC 頁面，優先側錄該頁面真實發出的 GraphQL 回應；
-        若尚未開售或未回傳 JSON，則以統一格式 (pool='jkc'/'tnc', combination='12') 進行 HTML 備援。
-        """
         url = f"{self.base_url}/{sp_pool}/{iso_date}/{venue}/{first_r}"
         sniffed_jsons = []
 
@@ -455,7 +463,6 @@ class HKJCOddsSnapshotScraper:
         now_ts = self._now_hkt_str()
         first_race_id = f"{iso_date.replace('-', '')}_{venue}_R{first_r:02d}"
 
-        # 1. 優先從側錄到的 GraphQL JSON 遞迴抽取 (支援 combString/oddsValue 與 code/currentOdds)
         gql_rows = []
 
         def walk_fo(node):
@@ -498,7 +505,6 @@ class HKJCOddsSnapshotScraper:
                     })
             return out
 
-        # 2. 統一格式 HTML 備援 (pool='jkc'/'tnc', combination='12')
         soup = BeautifulSoup(html, "html.parser")
         rows = []
         for el in soup.find_all(attrs={"id": re.compile(r"odds_", re.IGNORECASE)}):
@@ -557,8 +563,23 @@ class HKJCOddsSnapshotScraper:
             )
             page = context.new_page()
 
-            page.goto(f"{self.base_url}/wp/{iso_date}/{v_override or 'HV'}/1", wait_until="domcontentloaded", timeout=25000)
-            page.wait_for_timeout(1200)
+            # 側錄頁面初始化時真實發出的 GraphQL URL 與授權 Headers（繞過 RBAC 403）
+            captured_gql_url = self.graphql_url
+            captured_gql_headers = {}
+
+            def on_gql_req(req):
+                nonlocal captured_gql_url, captured_gql_headers
+                if "graphql" in req.url.lower() and req.method == "POST":
+                    captured_gql_url = req.url
+                    if req.headers:
+                        captured_gql_headers = dict(req.headers)
+
+            page.on("request", on_gql_req)
+            try:
+                page.goto(f"{self.base_url}/wp/{iso_date}/{v_override or 'HV'}/1", wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(1800)
+            finally:
+                page.remove_listener("request", on_gql_req)
 
             venue = v_override
             payload_data = None
@@ -566,7 +587,9 @@ class HKJCOddsSnapshotScraper:
             candidates = [venue] if venue else ["ST", "HV"]
             for cand in candidates:
                 print(f"[單次 GraphQL 全彩池查詢] 正在查詢 {iso_date} [{cand}] (模式: {mode})...")
-                status, raw_body = self._post_graphql(page, official_query, {"date": iso_date, "venueCode": cand})
+                status, raw_body = self._browser_fetch_graphql(
+                    page, captured_gql_url, captured_gql_headers, official_query, {"date": iso_date, "venueCode": cand}
+                )
                 if status == 200:
                     parsed = json.loads(raw_body)
                     if "errors" in parsed and not parsed.get("data"):
