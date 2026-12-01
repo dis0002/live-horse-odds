@@ -150,11 +150,9 @@ class HKJCOddsSnapshotScraper:
             return True
         return pool_norm.lower() in CORE_TARGET_POOLS
 
-    def _build_full_graphql_query(self, pm_odds_types):
+    def _build_official_pm_query(self, pm_odds_types):
         """
-        完全對齊 HKJC info.cld.hkjc.com/graphql/base/v1/ 官方 Schema：
-        - raceMeetings 取得賽事條件、pmPools 賠率、poolInvs 投注額與時間戳
-        - foPools(oddsTypes:[JKC, TNC]) 直接取得騎師王與練馬師王固定賠率組合
+        完全使用已驗證通過的官方 raceMeetings Schema 欄位（不含會引發 400 的未知子欄位）
         """
         pm_enum_str = " ".join(pm_odds_types)
         return f"""
@@ -227,17 +225,6 @@ class HKJCOddsSnapshotScraper:
                 oddsValue
               }}
             }}
-            foPools(oddsTypes: [JKC TNC]) {{
-              id
-              instNo
-              status
-              oddsType
-              lastUpdateTime
-              oddsNodes {{
-                combString
-                oddsValue
-              }}
-            }}
             jkcInstNo: foPools(oddsTypes: [JKC], filters: ["top"]) {{
               instNo
             }}
@@ -248,7 +235,7 @@ class HKJCOddsSnapshotScraper:
         }}
         """
 
-    def _post_graphql(self, page, query, variables):
+    def _post_graphql(self, page, query, variables, operation_name="raceMeetings"):
         try:
             resp = page.context.request.post(
                 self.graphql_url,
@@ -259,7 +246,7 @@ class HKJCOddsSnapshotScraper:
                     "referer": "https://bet.hkjc.com/"
                 },
                 data={
-                    "operationName": "raceMeetings",
+                    "operationName": operation_name,
                     "query": query,
                     "variables": variables
                 },
@@ -272,13 +259,6 @@ class HKJCOddsSnapshotScraper:
     def _parse_official_graphql_data(
         self, payload, iso_date, venue, pool_mode="CORE", target_race_nos=None
     ):
-        """
-        精準解析官方 raceMeetings 回傳結構：
-        1. 賽事條件 (races)
-        2. 彩池投注額 (poolInvs -> investment + lastUpdateTime)
-        3. 平分彩池賠率 (pmOdds -> oddsNodes + 自動繼承同場最新 lastUpdateTime)
-        4. 固定賠率彩池 (foPools -> JKC 騎師王 & TNC 練馬師王)
-        """
         dt_obj = datetime.strptime(iso_date, "%Y-%m-%d")
         now_ts = self._now_hkt_str()
         fallback_short_ts = self._now_hk_short_ts()
@@ -293,7 +273,6 @@ class HKJCOddsSnapshotScraper:
         if not target_meeting:
             return [], [], [], []
 
-        # 建立每場次最新時間戳對照表 (解決 fftop/qtttop/tritop/tcetop 無獨立 lastUpdateTime 問題)
         race_upd_map = {}
         global_latest_upd = ""
 
@@ -318,7 +297,6 @@ class HKJCOddsSnapshotScraper:
         if not global_latest_upd:
             global_latest_upd = fallback_short_ts
 
-        # 1. 解析賽事條件與獨贏 (winOdds)
         conditions = []
         odds_rows = []
         available_races = []
@@ -373,7 +351,6 @@ class HKJCOddsSnapshotScraper:
         available_races = sorted(available_races)
         first_race_no = (target_race_nos[0] if target_race_nos else (available_races[0] if available_races else 1))
 
-        # 2. 解析各場次及過關彩池投注額 (poolInvs)
         turnover_rows = []
         for inv in (target_meeting.get("poolInvs") or []):
             p_type_raw = str(inv.get("oddsType") or "").strip().upper()
@@ -407,7 +384,6 @@ class HKJCOddsSnapshotScraper:
                 "scraped_at_hkt": now_ts
             })
 
-        # 3. 解析平分彩池賠率 (pmOdds: pla, qin, qpl, tritop, tcetop, fct, fftop, qtttop...)
         for pm in (target_meeting.get("pmOdds") or []):
             p_type_raw = str(pm.get("oddsType") or "").strip().upper()
             p_norm = self._norm_pool_name(p_type_raw, p_type_raw.lower())
@@ -420,7 +396,6 @@ class HKJCOddsSnapshotScraper:
                 continue
 
             race_id = f"{iso_date.replace('-', '')}_{venue}_R{use_r:02d}"
-            # 若 fftop / qtttop / tritop / tcetop 自身無 lastUpdateTime，自動繼承該場最新時間戳
             upd_str = (
                 self._format_iso_to_hk_ts(pm.get("lastUpdateTime"))
                 or race_upd_map.get(use_r)
@@ -444,44 +419,32 @@ class HKJCOddsSnapshotScraper:
                         "scraped_at_hkt": now_ts
                     })
 
-        # 4. 解析固定賠率彩池 (foPools: JKC 騎師王 & TNC 練馬師王)
-        first_race_id = f"{iso_date.replace('-', '')}_{venue}_R{first_race_no:02d}"
-        for fo in (target_meeting.get("foPools") or []):
-            p_type_raw = str(fo.get("oddsType") or "").strip().upper()
-            p_norm = self._norm_pool_name(p_type_raw, p_type_raw.lower())
-            if not self._is_pool_allowed(p_norm, pool_mode):
-                continue
-
-            upd_str = (
-                self._format_iso_to_hk_ts(fo.get("lastUpdateTime"))
-                or race_upd_map.get(first_race_no)
-                or global_latest_upd
-            )
-
-            for node in (fo.get("oddsNodes") or []):
-                comb = str(node.get("combString") or "").strip().replace(",", "-")
-                ov = self._unwrap_scalar(node.get("oddsValue"))
-                if comb and ov:
-                    odds_rows.append({
-                        "race_id": first_race_id,
-                        "race_date": iso_date,
-                        "venue": venue,
-                        "race_no": first_race_no,
-                        "pool": p_norm,
-                        "combination": comb,
-                        "odds_or_value": ov,
-                        "source_type": "BATCH_GRAPHQL",
-                        "last_update": upd_str,
-                        "scraped_at_hkt": now_ts
-                    })
-
         return available_races, conditions, odds_rows, turnover_rows
 
-    def _extract_jkc_tnc_html_fallback(self, page, iso_date, venue, first_r, sp_pool, default_upd):
-        """僅在 foPools 尚未開售或未回傳時作為保險備援，格式與 BATCH_GRAPHQL 完全一致"""
+    def _fetch_jkc_tnc_via_sniffer_or_html(self, page, iso_date, venue, first_r, sp_pool, default_upd):
+        """
+        造訪 JKC / TNC 頁面，優先側錄該頁面真實發出的 GraphQL 回應；
+        若尚未開售或未回傳 JSON，則以統一格式 (pool='jkc'/'tnc', combination='12') 進行 HTML 備援。
+        """
         url = f"{self.base_url}/{sp_pool}/{iso_date}/{venue}/{first_r}"
-        page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        page.wait_for_timeout(1500)
+        sniffed_jsons = []
+
+        def on_resp(resp):
+            try:
+                if resp.status == 200 and ("graphql" in resp.url.lower() or "json" in resp.headers.get("content-type", "").lower()):
+                    data = resp.json()
+                    if data:
+                        sniffed_jsons.append(data)
+            except Exception:
+                pass
+
+        page.on("response", on_resp)
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(1600)
+        finally:
+            page.remove_listener("response", on_resp)
+
         html = page.content()
         body_text = re.sub(r"\s+", " ", page.inner_text("body")).strip()
         if "NO INFORMATION" in body_text.upper() or "NOT AVAILABLE" in body_text.upper():
@@ -492,6 +455,50 @@ class HKJCOddsSnapshotScraper:
         now_ts = self._now_hkt_str()
         first_race_id = f"{iso_date.replace('-', '')}_{venue}_R{first_r:02d}"
 
+        # 1. 優先從側錄到的 GraphQL JSON 遞迴抽取 (支援 combString/oddsValue 與 code/currentOdds)
+        gql_rows = []
+
+        def walk_fo(node):
+            if isinstance(node, dict):
+                comb = (
+                    node.get("combString")
+                    or node.get("contestantNo")
+                    or node.get("jockeyCode")
+                    or node.get("trainerCode")
+                    or node.get("code")
+                )
+                ov = self._unwrap_scalar(
+                    node.get("oddsValue")
+                    if node.get("oddsValue") is not None
+                    else (node.get("currentOdds") if node.get("currentOdds") is not None else node.get("odds"))
+                )
+                if comb is not None and ov and re.match(r"^\d+(\.\d+)?$|^(SCR|REF)$", ov.upper()):
+                    comb_s = str(comb).strip()
+                    if len(comb_s) <= 20:
+                        gql_rows.append((comb_s, ov))
+                for v in node.values():
+                    walk_fo(v)
+            elif isinstance(node, list):
+                for el in node:
+                    walk_fo(el)
+
+        for j_obj in sniffed_jsons:
+            walk_fo(j_obj)
+
+        if gql_rows:
+            seen = set()
+            out = []
+            for cb, val in gql_rows:
+                if cb not in seen:
+                    seen.add(cb)
+                    out.append({
+                        "race_id": first_race_id, "race_date": iso_date, "venue": venue, "race_no": first_r,
+                        "pool": sp_pool, "combination": cb, "odds_or_value": val,
+                        "source_type": "BATCH_GRAPHQL", "last_update": upd_ts, "scraped_at_hkt": now_ts
+                    })
+            return out
+
+        # 2. 統一格式 HTML 備援 (pool='jkc'/'tnc', combination='12')
         soup = BeautifulSoup(html, "html.parser")
         rows = []
         for el in soup.find_all(attrs={"id": re.compile(r"odds_", re.IGNORECASE)}):
@@ -541,7 +548,7 @@ class HKJCOddsSnapshotScraper:
             mode = "CORE"
 
         pm_list = CORE_PM_ODDS_TYPES if mode == "CORE" else ALL_PM_ODDS_TYPES
-        full_query = self._build_full_graphql_query(pm_list)
+        official_query = self._build_official_pm_query(pm_list)
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless)
@@ -550,38 +557,28 @@ class HKJCOddsSnapshotScraper:
             )
             page = context.new_page()
 
-            # 僅開啟一次首頁建立合法 Session Cookie
             page.goto(f"{self.base_url}/wp/{iso_date}/{v_override or 'HV'}/1", wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(1200)
 
-            # 自動偵測本地賽馬場 (ST 或 HV)
             venue = v_override
             payload_data = None
 
             candidates = [venue] if venue else ["ST", "HV"]
             for cand in candidates:
                 print(f"[單次 GraphQL 全彩池查詢] 正在查詢 {iso_date} [{cand}] (模式: {mode})...")
-                status, raw_body = self._post_graphql(page, full_query, {"date": iso_date, "venueCode": cand})
+                status, raw_body = self._post_graphql(page, official_query, {"date": iso_date, "venueCode": cand})
                 if status == 200:
                     parsed = json.loads(raw_body)
                     if "errors" in parsed and not parsed.get("data"):
-                        print(f"[GraphQL 警告] {parsed['errors'][0].get('message', '')[:200]}")
-                        # 若 foPools 參數不支援，自動降級為不含 foPools 的 pmPools 查詢
-                        fallback_query = full_query.split("foPools(oddsTypes: [JKC TNC])")[0] + """
-                            jkcInstNo: foPools(oddsTypes: [JKC], filters: ["top"]) { instNo }
-                            tncInstNo: foPools(oddsTypes: [TNC], filters: ["top"]) { instNo }
-                          }
-                        }
-                        """
-                        status2, raw_body2 = self._post_graphql(page, fallback_query, {"date": iso_date, "venueCode": cand})
-                        if status2 == 200:
-                            parsed = json.loads(raw_body2)
-
+                        print(f"[GraphQL 錯誤明細] {parsed['errors'][0].get('message', '')[:250]}")
+                        continue
                     meetings = (parsed.get("data") or {}).get("raceMeetings") or []
                     if any(str(m.get("venueCode") or "").upper() == cand for m in meetings):
                         venue = cand
                         payload_data = parsed
                         break
+                else:
+                    print(f"[GraphQL HTTP {status}] {raw_body[:250]}")
 
             if not venue or not payload_data:
                 print(f"[提示] {iso_date} 並非本地賽馬日 (無 ST 或 HV 賽事)，跳過擷取。")
@@ -592,15 +589,13 @@ class HKJCOddsSnapshotScraper:
                 payload_data, iso_date, venue, pool_mode=mode, target_race_nos=target_race_nos
             )
 
-            # 檢查 JKC 與 TNC 是否已從 foPools 取得；若未回傳則快速補抓並統一格式
             first_r = target_race_nos[0] if target_race_nos else (available_races[0] if available_races else 1)
-            existing_pools = {x["pool"] for x in all_odds}
             default_upd = all_conditions[0]["last_update"] if all_conditions else self._now_hk_short_ts()
 
             for sp_pool in ("jkc", "tnc"):
-                if self._is_pool_allowed(sp_pool, mode) and sp_pool not in existing_pools:
-                    fb_rows = self._extract_jkc_tnc_html_fallback(page, iso_date, venue, first_r, sp_pool, default_upd)
-                    all_odds.extend(fb_rows)
+                if self._is_pool_allowed(sp_pool, mode):
+                    sp_rows = self._fetch_jkc_tnc_via_sniffer_or_html(page, iso_date, venue, first_r, sp_pool, default_upd)
+                    all_odds.extend(sp_rows)
 
             browser.close()
 
@@ -641,4 +636,3 @@ if __name__ == "__main__":
         target_race_nos=races_arg,
         pool_mode=mode_arg
     )
-
