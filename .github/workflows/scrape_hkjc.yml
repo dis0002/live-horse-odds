@@ -1,92 +1,109 @@
-name: Scrape HKJC Racing Odds
+name: HKJC All-Pool Odds & Turnover Snapshot
 
 on:
-  # 1. Manual trigger from the GitHub Actions tab with custom inputs
+  schedule:
+    # 香港時間 (UTC+8) 賽馬日自動快照排程：
+    # 1. 逢星期三夜賽：HKT 19:00 (UTC 11:00) 開賽初盤 + HKT 22:45 (UTC 14:45) 尾場終盤
+    - cron: '0 11 * * 3'
+    - cron: '45 14 * * 3'
+    # 2. 逢星期六及星期日日賽：HKT 12:45 (UTC 04:45) 開賽初盤 + HKT 17:40 (UTC 09:40) 尾場終盤
+    - cron: '45 4 * * 6,0'
+    - cron: '40 9 * * 6,0'
+
   workflow_dispatch:
     inputs:
-      date:
-        description: "Race Date (YYYY-MM-DD). Leave blank for today (HKT)."
+      race_date:
+        description: '賽馬日期 (YYYY-MM-DD 或 YYYY/MM/DD，留空自動使用香港今日日期)'
         required: false
-        default: ""
+        default: ''
       venue:
-        description: "Venue (ST or HV)"
-        required: true
-        default: "ST"
+        description: '本地馬場 (AUTO=自動偵測, ST=沙田, HV=跑馬地)'
+        required: false
+        default: 'AUTO'
         type: choice
         options:
+          - AUTO
           - ST
           - HV
-      races:
-        description: "Space-separated race numbers (e.g., 1 2 3 4 5 6 7 8 9 10)"
-        required: true
-        default: "1 2 3 4 5 6 7 8 9 10"
-
-  # 2. Scheduled triggers (Times in UTC; HKT is UTC+8)
-  # Runs every Wednesday at 10:30 UTC (18:30 HKT - before Happy Valley night races)
-  # Runs every Sunday at 04:30 UTC (12:30 HKT - before Sha Tin afternoon races)
-  schedule:
-    - cron: "30 10 * * 3"
-    - cron: "30 4 * * 0"
+      race_nos:
+        description: '指定場次編號 (留空抓取全部場次，或用逗號分隔如: 1,4,8)'
+        required: false
+        default: ''
 
 permissions:
-  contents: write # Allows the workflow to commit and push CSV files back to the repo
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  scrape:
+  snapshot-odds:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: 1. 檢出倉庫程式碼與歷史快照
         uses: actions/checkout@v4
 
-      - name: Set up Python
+      - name: 2. 設定 Python 3.11 環境 (啟用 pip 快取)
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: "pip"
+          python-version: '3.11'
+          cache: 'pip'
 
-      - name: Install Python dependencies
+      - name: 3. 安裝 Python 依賴套件
+        run: pip install -r requirements.txt
+
+      - name: 4. 快取並安裝 Playwright Chromium
+        uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: 5. 安裝 Chromium 系統依賴
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install chromium
+          fi
+          playwright install-deps chromium
 
-      - name: Install Playwright Chromium (for HTML fallback)
-        run: playwright install --with-deps chromium
-
-      - name: Run HKJC Scraper
+      - name: 6. 執行全彩池賠率、賽事條件與投注額快照擷取
         run: |
-          # Determine date (use manual input if provided, otherwise today in HKT)
-          if [ -n "${{ github.event.inputs.date }}" ]; then
-            RACE_DATE="${{ github.event.inputs.date }}"
-          else
-            RACE_DATE=$(TZ="Asia/Hong_Kong" date +%Y-%m-%d)
+          DISPLAY_DATE="${{ github.event.inputs.race_date }}"
+          if [ -z "$DISPLAY_DATE" ]; then
+            DISPLAY_DATE="HK_TODAY"
+          fi
+          DISPLAY_VENUE="${{ github.event.inputs.venue }}"
+          if [ -z "$DISPLAY_VENUE" ]; then
+            DISPLAY_VENUE="AUTO"
           fi
 
-          # Determine venue (use manual input if provided, otherwise HV on Wed / ST on Sun)
-          if [ -n "${{ github.event.inputs.venue }}" ]; then
-            VENUE="${{ github.event.inputs.venue }}"
-          else
-            DAY_OF_WEEK=$(TZ="Asia/Hong_Kong" date +%u)
-            if [ "$DAY_OF_WEEK" -eq 3 ]; then
-              VENUE="HV"
-            else
-              VENUE="ST"
+          echo "### 📸 HKJC 全彩池賠率與投注額快照報告 (${DISPLAY_DATE} | ${DISPLAY_VENUE})" >> $GITHUB_STEP_SUMMARY
+          echo '```text' >> $GITHUB_STEP_SUMMARY
+          python -u hkjc_odds_snapshot_scraper.py "${{ github.event.inputs.race_date }}" "$DISPLAY_VENUE" "${{ github.event.inputs.race_nos }}" \vert{} tee -a $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          echo "### 📊 快照資料庫累計規模" >> $GITHUB_STEP_SUMMARY
+          for f in hkjc_race_conditions.csv hkjc_all_pool_odds.csv hkjc_pool_turnover.csv; do
+            if [ -f "$f" ]; then
+              ROWS=$(($(wc -l < "$f") - 1))
+              echo "- \`${f}\`: **${ROWS}** 筆紀錄" >> $GITHUB_STEP_SUMMARY
             fi
-          fi
+          done
 
-          RACES="${{ github.event.inputs.races || '1 2 3 4 5 6 7 8 9 10' }}"
-
-          echo "Scraping Date: $RACE_DATE | Venue: $VENUE | Races: $RACES"
-          python main.py --date "$RACE_DATE" --venue "$VENUE" --races $RACES --out data
-
-      - name: Commit and push scraped CSVs
+      - name: 7. 自動提交快照 CSV 至倉庫
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add data/
-          if git diff --staged --quiet; then
-            echo "No new CSV data to commit."
-          else
-            git commit -m "chore: update HKJC odds data ($(TZ='Asia/Hong_Kong' date +'%Y-%m-%d %H:%M HKT'))"
+          for f in hkjc_race_conditions.csv hkjc_all_pool_odds.csv hkjc_pool_turnover.csv; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            fi
+          done
+          if ! git diff --staged --quiet; then
+            git pull --rebase origin main || true
+            git commit -m "Snapshot HKJC all-pool odds, conditions & turnover"
             git push
+          else
+            echo "無新增快照資料，無需提交。"
           fi
