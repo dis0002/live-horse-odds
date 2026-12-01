@@ -12,6 +12,27 @@ from playwright.sync_api import sync_playwright
 SINGLE_RACE_POOLS = ["wp", "wpq", "tri", "tce", "fct", "ff", "qtt"]
 MULTI_AND_SPECIAL_POOLS = ["dbl", "dt", "tbl", "6up", "jkc", "tnc"]
 
+POOL_CODE_NORMALIZE = {
+    "WIN": "win",
+    "PLA": "pla",
+    "PLACE": "pla",
+    "QIN": "qin",
+    "QPL": "qpl",
+    "TRI": "tri",
+    "TCE": "tce",
+    "FCT": "fct",
+    "F-F": "ff",
+    "FF": "ff",
+    "QTT": "qtt",
+    "DBL": "dbl",
+    "D-T": "dt",
+    "DT": "dt",
+    "TBL": "tbl",
+    "6UP": "6up",
+    "JKC": "jkc",
+    "TNC": "tnc"
+}
+
 CONDITION_COLUMNS = [
     "race_id", "race_date", "venue", "race_no",
     "date_short", "day_of_week", "post_time",
@@ -60,7 +81,7 @@ class HKJCOddsSnapshotScraper:
 
     @staticmethod
     def _normalize_date(date_input):
-        """統一轉換為 YYYY-MM-DD 格式"""
+        """統一轉換為 YYYY-MM-DD 格式（相容 YYYY/MM/DD 與 YYYY-MM-DD）"""
         s = str(date_input).strip().replace("/", "-")
         dt = datetime.strptime(s, "%Y-%m-%d")
         return dt.strftime("%Y-%m-%d")
@@ -70,6 +91,25 @@ class HKJCOddsSnapshotScraper:
         """從頁面文字擷取 'Last Update: 29/11/2026 14:26'"""
         m = re.search(r"Last\s*Update\s*:\s*(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2})", text, re.IGNORECASE)
         return m.group(1).strip() if m else ""
+
+    @staticmethod
+    def _unwrap_scalar(val):
+        """解包馬會 GraphQL 可能回傳的巢狀值，例如 {'oddsValue': '4.2'} 或直接字串"""
+        if val is None:
+            return None
+        if isinstance(val, dict):
+            for k in ("oddsValue", "value", "odds", "currentOdds", "amount", "turnover"):
+                if val.get(k) is not None:
+                    return str(val[k]).strip()
+            return None
+        return str(val).strip()
+
+    @staticmethod
+    def _norm_pool_name(raw_pool, fallback_code):
+        if not raw_pool:
+            return fallback_code
+        up = str(raw_pool).strip().upper()
+        return POOL_CODE_NORMALIZE.get(up, up.lower())
 
     def detect_local_venue_and_races(self, page, iso_date):
         """
@@ -94,7 +134,6 @@ class HKJCOddsSnapshotScraper:
             except Exception:
                 continue
 
-        # 備援：透過 RaceCard.aspx 確認本地馬場與場次選單
         if not detected_venue:
             for cand in ("ST", "HV"):
                 rc_url = f"{self.racecard_url}?RaceDate={slash_date}&Racecourse={cand}&RaceNo=1"
@@ -109,7 +148,6 @@ class HKJCOddsSnapshotScraper:
         if not detected_venue:
             return None, []
 
-        # 偵測該本地賽馬日共有幾場 (通常 8-11 場)
         max_race = 11 if detected_venue == "ST" else 9
         valid_races = []
         for r_no in range(1, max_race + 1):
@@ -131,23 +169,19 @@ class HKJCOddsSnapshotScraper:
 
         return detected_venue, valid_races
 
-    def _parse_race_conditions(self, body_text, html_content, iso_date, venue, race_no, last_update):
+    def _parse_race_conditions(self, body_text, iso_date, venue, race_no, last_update):
         """
-        解析賽事條件字串，例如：
+        解析賽事條件字串並將每個項目拆分為獨立欄位：
         '29/11, SUN, 13:45, Class 4, 1200m, TURF, CHEVALIER COLD STORAGE & LOGISTICS HANDICAP, "C" Course, GOOD'
-        將每個項目拆分為獨立欄位。
         """
         dt_obj = datetime.strptime(iso_date, "%Y-%m-%d")
-        default_short = dt_obj.strftime("%d/%m")
-        default_dow = dt_obj.strftime("%a").upper()
-
         record = {
             "race_id": f"{iso_date.replace('-', '')}_{venue}_R{race_no:02d}",
             "race_date": iso_date,
             "venue": venue,
             "race_no": race_no,
-            "date_short": default_short,
-            "day_of_week": default_dow,
+            "date_short": dt_obj.strftime("%d/%m"),
+            "day_of_week": dt_obj.strftime("%a").upper(),
             "post_time": "",
             "race_class": "",
             "distance_m": "",
@@ -159,7 +193,6 @@ class HKJCOddsSnapshotScraper:
             "scraped_at_hkt": self._now_hkt_str()
         }
 
-        # 尋找包含 "DD/MM, DAY, HH:MM, Class X, XXXXm, ..." 的特徵區塊
         cond_pattern = re.search(
             r'(\d{1,2}/\d{1,2})\s*,\s*(MON|TUE|WED|THU|FRI|SAT|SUN)\s*,\s*(\d{1,2}:\d{2})\s*,\s*([^|\n]+)',
             body_text,
@@ -172,8 +205,12 @@ class HKJCOddsSnapshotScraper:
             record["post_time"] = cond_pattern.group(3).strip()
             tail_str = cond_pattern.group(4).strip()
 
-            # 截斷後續可能連帶的按鈕或選單文字
-            tail_str = re.split(r'\b(?:Win|Place|Quinella|Last Update|Sectional|Race Card)\b', tail_str, maxsplit=1, flags=re.IGNORECASE)[0]
+            tail_str = re.split(
+                r'\b(?:Win|Place|Quinella|Last Update|Sectional|Race Card)\b',
+                tail_str,
+                maxsplit=1,
+                flags=re.IGNORECASE
+            )[0]
             parts = [p.strip() for p in tail_str.split(",") if p.strip()]
 
             remaining_parts = []
@@ -199,7 +236,6 @@ class HKJCOddsSnapshotScraper:
             if remaining_parts:
                 record["race_name"] = ", ".join(remaining_parts)
         else:
-            # 備援逐項正則抽取
             t_m = re.search(r'\b(\d{1,2}:\d{2})\b', body_text[:1200])
             if t_m:
                 record["post_time"] = t_m.group(1)
@@ -228,105 +264,176 @@ class HKJCOddsSnapshotScraper:
 
     def _navigate_and_capture(self, page, url, wait_ms=2200):
         """
-        載入網頁並同時攔截所有 GraphQL / JSON 回應；
-        回傳 (captured_json_list, rendered_html, rendered_body_text, last_update_str)
+        載入網頁並同步攔截 HTTP GraphQL/JSON 回應與 WebSocket JSON 幀；
+        回傳 (captured_json_list, debug_meta, rendered_html, rendered_body_text, last_update_str)
         """
         captured_jsons = []
+        debug_meta = {"http_200": 0, "http_400": 0, "ws_frames": 0, "top_keys": set()}
+
+        def record_payload(src_url, data_obj, channel="HTTP"):
+            if isinstance(data_obj, dict):
+                if "errors" in data_obj and not data_obj.get("data"):
+                    debug_meta["http_400"] += 1
+                    return
+                for k in data_obj.keys():
+                    debug_meta["top_keys"].add(str(k))
+                if isinstance(data_obj.get("data"), dict):
+                    for k in data_obj["data"].keys():
+                        debug_meta["top_keys"].add(f"data.{k}")
+            captured_jsons.append({"url": src_url, "channel": channel, "data": data_obj})
 
         def handle_response(response):
             try:
-                if response.status == 200:
-                    r_url = response.url.lower()
-                    ctype = response.headers.get("content-type", "").lower()
-                    if "graphql" in r_url or "json" in ctype or "/api/" in r_url:
+                r_url = response.url.lower()
+                ctype = response.headers.get("content-type", "").lower()
+                if "graphql" in r_url or "json" in ctype or "/api/" in r_url:
+                    if response.status == 200:
                         data = response.json()
                         if data:
-                            captured_jsons.append({"url": response.url, "data": data})
+                            debug_meta["http_200"] += 1
+                            record_payload(response.url, data, channel="HTTP")
+                    elif response.status >= 400:
+                        debug_meta["http_400"] += 1
             except Exception:
                 pass
 
+        def handle_websocket(ws):
+            def on_frame_received(payload):
+                try:
+                    if isinstance(payload, str) and "{" in payload:
+                        start_idx = payload.find("{")
+                        parsed = json.loads(payload[start_idx:])
+                        debug_meta["ws_frames"] += 1
+                        record_payload(ws.url, parsed, channel="WS")
+                except Exception:
+                    pass
+
+            ws.on("framereceived", on_frame_received)
+
         page.on("response", handle_response)
+        page.on("websocket", handle_websocket)
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=25000)
             try:
-                page.wait_for_selector("table, [class*='odds'], [class*='pool'], [class*='turnover']", timeout=7000)
+                page.wait_for_selector("table", timeout=6000)
             except Exception:
                 pass
             page.wait_for_timeout(wait_ms)
         finally:
             page.remove_listener("response", handle_response)
+            page.remove_listener("websocket", handle_websocket)
 
         html = page.content()
         body_text = self._clean_text(page.inner_text("body"))
         last_update = self._extract_last_update(body_text)
-        return captured_jsons, html, body_text, last_update
+        return captured_jsons, debug_meta, html, body_text, last_update
 
-    @staticmethod
-    def _extract_odds_from_json_payloads(captured_jsons, pool_code):
+    def _extract_odds_from_json_payloads(self, captured_jsons, pool_code):
         """
-        嘗試從攔截到的 GraphQL / JSON 回應遞迴抽取賠率項目
+        對齊馬會 GraphQL 實際鍵名結構：
+        1. poolOdds -> oddsNodes: [{'combString': '1,2', 'oddsValue': '12.5'}, ...]
+        2. runners: [{'no': '1', 'winOdds': {'oddsValue': '3.4'}, 'plaOdds': {'oddsValue': '1.5'}}, ...]
+        3. 騎師王 / 練馬師王: jkc / tnc 節點中的 code / name 與 oddsValue
         """
         items = []
+        matched_schemas = set()
 
-        def walk(node):
+        def is_valid_odds_token(val_str):
+            if not val_str:
+                return False
+            up = val_str.upper()
+            return bool(re.match(r"^\d+(\.\d+)?$", up)) or up in ("SCR", "REF", "---")
+
+        def walk(node, inherited_pool=None):
             if isinstance(node, dict):
-                # 常見 HKJC GraphQL 賠率節點結構: combString / odds / poolType / runnerNo
-                comb = (
-                    node.get("combString")
-                    or node.get("combination")
-                    or node.get("runnerNo")
-                    or node.get("horseNo")
-                    or node.get("id")
-                )
-                odds_val = (
-                    node.get("odds")
-                    or node.get("winOdds")
-                    or node.get("currentOdds")
-                    or node.get("value")
-                )
-                p_type = str(node.get("poolType") or node.get("oddsType") or "").lower()
+                cur_pool = inherited_pool
+                for p_key in ("poolType", "oddsType", "poolCode", "pool"):
+                    if isinstance(node.get(p_key), str) and node.get(p_key).strip():
+                        cur_pool = self._norm_pool_name(node[p_key], pool_code)
+                        break
 
-                if comb is not None and odds_val is not None:
-                    odds_str = str(odds_val).strip()
-                    if re.match(r'^\d+(\.\d+)?$', odds_str) or odds_str in ("SCR", "REF"):
-                        sub_pool = p_type if p_type else pool_code
-                        items.append((sub_pool, str(comb).strip(), odds_str))
+                # 模式 A: 馬會標準 poolOdds 結構 (含 oddsNodes 列表)
+                if isinstance(node.get("oddsNodes"), list):
+                    matched_schemas.add("oddsNodes")
+                    for od in node["oddsNodes"]:
+                        if not isinstance(od, dict):
+                            continue
+                        comb = (
+                            od.get("combString")
+                            or od.get("combination")
+                            or od.get("runnerNo")
+                            or od.get("code")
+                        )
+                        val = self._unwrap_scalar(
+                            od.get("oddsValue") if od.get("oddsValue") is not None else od.get("odds")
+                        )
+                        if comb is not None and is_valid_odds_token(val):
+                            comb_clean = str(comb).strip().replace(",", "-")
+                            items.append((cur_pool or pool_code, comb_clean, val))
 
-                # 專門處理 WP 同時包含 winOdds 與 placeOdds 的物件
-                if "runnerNo" in node and ("winOdds" in node or "placeOdds" in node):
-                    r_no = str(node["runnerNo"]).strip()
-                    if node.get("winOdds") is not None:
-                        items.append(("win", r_no, str(node["winOdds"]).strip()))
-                    if node.get("placeOdds") is not None:
-                        items.append(("pla", r_no, str(node["placeOdds"]).strip()))
+                # 模式 B: 馬匹出賽列表 runners (含 winOdds / plaOdds / placeOdds)
+                r_no_raw = node.get("no") or node.get("runnerNo") or node.get("horseNo") or node.get("code")
+                if r_no_raw is not None and any(k in node for k in ("winOdds", "plaOdds", "placeOdds")):
+                    r_no = str(r_no_raw).strip()
+                    w_val = self._unwrap_scalar(node.get("winOdds"))
+                    p_val = self._unwrap_scalar(
+                        node.get("plaOdds") if node.get("plaOdds") is not None else node.get("placeOdds")
+                    )
+                    if is_valid_odds_token(w_val):
+                        matched_schemas.add("runners.winOdds")
+                        items.append(("win", r_no, w_val))
+                    if is_valid_odds_token(p_val):
+                        matched_schemas.add("runners.plaOdds")
+                        items.append(("pla", r_no, p_val))
+
+                # 模式 C: 通用組合節點 (combString + oddsValue / odds)
+                if "combString" in node and ("oddsValue" in node or "odds" in node):
+                    comb_clean = str(node["combString"]).strip().replace(",", "-")
+                    val = self._unwrap_scalar(
+                        node.get("oddsValue") if node.get("oddsValue") is not None else node.get("odds")
+                    )
+                    if is_valid_odds_token(val):
+                        matched_schemas.add("combString.oddsValue")
+                        items.append((cur_pool or pool_code, comb_clean, val))
+
+                # 模式 D: 騎師王 / 練馬師王 (jockeyCode / trainerCode + oddsValue)
+                jt_code = node.get("jockeyCode") or node.get("trainerCode") or node.get("contestantNo")
+                if jt_code is not None and ("oddsValue" in node or "odds" in node):
+                    val = self._unwrap_scalar(
+                        node.get("oddsValue") if node.get("oddsValue") is not None else node.get("odds")
+                    )
+                    if is_valid_odds_token(val):
+                        matched_schemas.add("jkc_tnc.oddsValue")
+                        items.append((cur_pool or pool_code, str(jt_code).strip(), val))
 
                 for v in node.values():
-                    walk(v)
+                    walk(v, inherited_pool=cur_pool)
+
             elif isinstance(node, list):
                 for elem in node:
-                    walk(elem)
+                    walk(elem, inherited_pool=inherited_pool)
 
         for entry in captured_jsons:
             walk(entry["data"])
 
-        # 去除重複並過濾無效雜訊
         seen = set()
         deduped = []
         for sp, cb, ov in items:
-            if len(cb) <= 25 and (sp, cb, ov) not in seen:
+            if len(cb) <= 30 and (sp, cb, ov) not in seen:
                 seen.add((sp, cb, ov))
                 deduped.append((sp, cb, ov))
-        return deduped
+
+        return deduped, sorted(list(matched_schemas))
 
     @staticmethod
     def _extract_odds_from_html(html, pool_code):
         """
-        HTML Fallback：當 GraphQL / JSON 無法解析時，直接從渲染後的 HTML 表格與元素擷取賠率
+        HTML Fallback：當 GraphQL / JSON 尚未載入或未命中時，從渲染後的 DOM / 表格擷取賠率
         """
         soup = BeautifulSoup(html, "html.parser")
         results = []
 
-        # 1. 優先檢查帶明確 id / data 属性的賠率格子 (如 winOdds_1, qinOdds_1_2)
+        # 1. 優先檢查帶明確 id 屬性的賠率元素
         for el in soup.find_all(attrs={"id": re.compile(r"Odds_", re.IGNORECASE)}):
             el_id = el.get("id", "")
             val = re.sub(r"\s+", "", el.get_text())
@@ -356,7 +463,7 @@ class HKJCOddsSnapshotScraper:
 
             header = [c.upper() for c in grid[0]]
 
-            # 情況 A: WP 獨贏及位置主表 (含 Horse No. / Win / Place)
+            # 情況 A: WP 獨贏及位置主表
             if pool_code == "wp" and any("WIN" in h for h in header) and any("PLACE" in h or "PLA" in h for h in header):
                 no_idx = next((i for i, h in enumerate(header) if "NO" in h or h == "#"), 0)
                 win_idx = next((i for i, h in enumerate(header) if "WIN" in h), -1)
@@ -371,7 +478,7 @@ class HKJCOddsSnapshotScraper:
                             results.append(("pla", h_no, r[pla_idx]))
                 continue
 
-            # 情況 B: WPQ 連贏 / 位置Q 二維矩陣表 (第一欄與第一列皆為馬號 1..14)
+            # 情況 B: WPQ 連贏 / 位置Q 二維矩陣表
             if pool_code == "wpq" and len(grid) >= 5 and len(grid[0]) >= 5:
                 col_nums = [c for c in grid[0][1:] if c.isdigit()]
                 if len(col_nums) >= 4:
@@ -387,17 +494,18 @@ class HKJCOddsSnapshotScraper:
                                         results.append((sub_pool_name, pair_key, val))
                     continue
 
-            # 情況 C: 通用組合列表型表格 (如 tri / tce / fct / ff / qtt / dbl / dt / tbl / 6up / jkc / tnc)
+            # 情況 C: 通用組合列表型表格
             for r in grid[1:]:
                 if len(r) >= 2:
-                    # 找出組合欄與賠率欄
-                    comb_candidates = [c for c in r[:-1] if re.match(r"^[\dA-Za-z\-\>\+\/\(\)\s]{1,25}$", c) and c != ""]
+                    comb_candidates = [
+                        c for c in r[:-1]
+                        if re.match(r"^[\dA-Za-z\-\>\+\/\(\)\s]{1,25}$", c) and c != ""
+                    ]
                     odds_val = r[-1]
                     if comb_candidates and re.match(r"^\d+(\.\d+)?$|^(SCR|REF)$", odds_val.upper()):
                         comb_str = " | ".join(comb_candidates[:2])
                         results.append((pool_code, comb_str, odds_val))
 
-        # 去重
         seen = set()
         deduped = []
         for sp, cb, ov in results:
@@ -406,22 +514,46 @@ class HKJCOddsSnapshotScraper:
                 deduped.append((sp, cb, ov))
         return deduped
 
-    @staticmethod
-    def _extract_turnover(captured_jsons, html):
+    def _extract_turnover(self, captured_jsons, html):
         """
-        優先從 JSON 提取各彩池投注額，失敗則從 HTML 表格提取
+        對齊馬會 GraphQL poolTurnovers / turnover 結構提取各彩池投注額，失敗則降級 HTML
         """
         turnover_rows = []
+        matched_keys = set()
 
-        # 1. JSON 嘗試
         def walk_to(node):
             if isinstance(node, dict):
-                p_name = node.get("poolName") or node.get("poolType") or node.get("name")
-                amt = node.get("turnover") or node.get("poolTotal") or node.get("investment") or node.get("amount")
-                if p_name is not None and amt is not None:
-                    amt_clean = re.sub(r"[^\d.]", "", str(amt))
-                    if amt_clean and float(amt_clean) > 0:
-                        turnover_rows.append((str(p_name).strip(), float(amt_clean), "JSON_API"))
+                p_name = (
+                    node.get("poolType")
+                    or node.get("poolName")
+                    or node.get("name")
+                    or node.get("poolCode")
+                )
+                amt_raw = (
+                    node.get("turnover")
+                    if node.get("turnover") is not None
+                    else (
+                        node.get("totalInvestment")
+                        if node.get("totalInvestment") is not None
+                        else (
+                            node.get("poolTotal")
+                            if node.get("poolTotal") is not None
+                            else node.get("investment")
+                        )
+                    )
+                )
+                amt_val = self._unwrap_scalar(amt_raw)
+                if p_name is not None and amt_val is not None:
+                    amt_clean = re.sub(r"[^\d.]", "", str(amt_val))
+                    if amt_clean:
+                        try:
+                            num = float(amt_clean)
+                            if num > 0:
+                                matched_keys.add("GraphQL.turnover")
+                                turnover_rows.append((str(p_name).strip(), num, "JSON_API"))
+                        except ValueError:
+                            pass
+
                 for v in node.values():
                     walk_to(v)
             elif isinstance(node, list):
@@ -438,9 +570,9 @@ class HKJCOddsSnapshotScraper:
                 if pn not in seen:
                     seen.add(pn)
                     out.append((pn, val, src))
-            return out
+            return out, sorted(list(matched_keys))
 
-        # 2. HTML Fallback
+        # HTML Fallback
         soup = BeautifulSoup(html, "html.parser")
         for table in soup.find_all("table"):
             for tr in table.find_all("tr"):
@@ -462,7 +594,7 @@ class HKJCOddsSnapshotScraper:
             if pn not in seen:
                 seen.add(pn)
                 out.append((pn, val, src))
-        return out
+        return out, ["HTML_TABLE"]
 
     @staticmethod
     def _append_dedup_csv(rows, csv_path, columns, subset_keys):
@@ -491,6 +623,9 @@ class HKJCOddsSnapshotScraper:
         all_odds = []
         all_turnovers = []
 
+        json_hit_pools = 0
+        html_fallback_pools = 0
+
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=self.headless)
             context = browser.new_context(
@@ -516,21 +651,31 @@ class HKJCOddsSnapshotScraper:
                 race_id = f"{iso_date.replace('-', '')}_{venue}_R{r_no:02d}"
                 print(f"\n--- 正在擷取 {iso_date} [{venue}] 第 {r_no} 場 ({race_id}) ---")
 
-                # 1. 逐個單場彩池擷取 (wp 同時取得賽事條件)
+                # 1. 逐個單場彩池擷取
                 for pool_code in SINGLE_RACE_POOLS:
                     url = f"{self.base_url}/{pool_code}/{iso_date}/{venue}/{r_no}"
-                    jsons, html, body_text, last_upd = self._navigate_and_capture(page, url, wait_ms=2000)
+                    jsons, dbg, html, body_text, last_upd = self._navigate_and_capture(page, url, wait_ms=2000)
 
                     if pool_code == "wp":
-                        cond_rec = self._parse_race_conditions(body_text, html, iso_date, venue, r_no, last_upd)
+                        cond_rec = self._parse_race_conditions(body_text, iso_date, venue, r_no, last_upd)
                         all_conditions.append(cond_rec)
-                        print(f"  [賽事條件] {cond_rec['post_time']} | {cond_rec['race_class']} | {cond_rec['distance_m']}m | {cond_rec['surface']} | {cond_rec['course']} | {cond_rec['going']} | {cond_rec['race_name']}")
+                        print(
+                            f"  [賽事條件] {cond_rec['post_time']} | {cond_rec['race_class']} | "
+                            f"{cond_rec['distance_m']}m | {cond_rec['surface']} | {cond_rec['course']} | "
+                            f"{cond_rec['going']} | {cond_rec['race_name']}"
+                        )
 
-                    extracted = self._extract_odds_from_json_payloads(jsons, pool_code)
-                    src_type = "JSON_API"
-                    if not extracted:
+                    extracted, schemas = self._extract_odds_from_json_payloads(jsons, pool_code)
+                    if extracted:
+                        src_type = "JSON_API"
+                        json_hit_pools += 1
+                        schema_note = f"schema={','.join(schemas)}"
+                    else:
                         extracted = self._extract_odds_from_html(html, pool_code)
                         src_type = "HTML_FALLBACK"
+                        html_fallback_pools += 1
+                        top_k = sorted(list(dbg["top_keys"]))[:4]
+                        schema_note = f"HTTP200={dbg['http_200']},WS={dbg['ws_frames']},keys={top_k}"
 
                     now_ts = self._now_hkt_str()
                     for sub_pool, comb, val in extracted:
@@ -547,13 +692,16 @@ class HKJCOddsSnapshotScraper:
                             "scraped_at_hkt": now_ts
                         })
 
-                    print(f"  -> 彩池 [{pool_code:<3}] 取得 {len(extracted):>3} 筆 ({src_type}) | Last Update: {last_upd or 'N/A'}")
+                    print(
+                        f"  -> 彩池 [{pool_code:<3}] 取得 {len(extracted):>3} 筆 ({src_type:<13} | {schema_note}) "
+                        f"| Last Update: {last_upd or 'N/A'}"
+                    )
                     time.sleep(self.delay_sec)
 
                 # 2. 擷取該場次投注額 (Turnover)
                 to_url = f"{self.base_url}/turnover/{iso_date}/{venue}/{r_no}"
-                to_jsons, to_html, _, to_upd = self._navigate_and_capture(page, to_url, wait_ms=1800)
-                to_items = self._extract_turnover(to_jsons, to_html)
+                to_jsons, to_dbg, to_html, _, to_upd = self._navigate_and_capture(page, to_url, wait_ms=1800)
+                to_items, to_schemas = self._extract_turnover(to_jsons, to_html)
                 now_ts = self._now_hkt_str()
                 for p_name, amt, src_type in to_items:
                     all_turnovers.append({
@@ -567,20 +715,30 @@ class HKJCOddsSnapshotScraper:
                         "last_update": to_upd,
                         "scraped_at_hkt": now_ts
                     })
-                print(f"  -> 投注額 [turnover] 取得 {len(to_items):>2} 項 | Last Update: {to_upd or 'N/A'}")
+                to_src_label = to_items[0][2] if to_items else "EMPTY"
+                print(
+                    f"  -> 投注額 [turnover] 取得 {len(to_items):>2} 項 ({to_src_label:<13} | {','.join(to_schemas)}) "
+                    f"| Last Update: {to_upd or 'N/A'}"
+                )
 
-                # 3. 嘗試擷取該場次對應的過關 / 騎師王 / 練馬師王彩池 (若該場無此彩池則自動略過)
+                # 3. 嘗試擷取該場次對應的過關 / 騎師王 / 練馬師王彩池
                 for m_pool in MULTI_AND_SPECIAL_POOLS:
                     m_url = f"{self.base_url}/{m_pool}/{iso_date}/{venue}/{r_no}"
-                    m_jsons, m_html, m_text, m_upd = self._navigate_and_capture(page, m_url, wait_ms=1500)
+                    m_jsons, m_dbg, m_html, m_text, m_upd = self._navigate_and_capture(page, m_url, wait_ms=1500)
                     if "NO INFORMATION" in m_text.upper() or "NOT AVAILABLE" in m_text.upper():
                         continue
 
-                    m_extracted = self._extract_odds_from_json_payloads(m_jsons, m_pool)
-                    m_src = "JSON_API"
-                    if not m_extracted:
+                    m_extracted, m_schemas = self._extract_odds_from_json_payloads(m_jsons, m_pool)
+                    if m_extracted:
+                        m_src = "JSON_API"
+                        json_hit_pools += 1
+                        m_note = f"schema={','.join(m_schemas)}"
+                    else:
                         m_extracted = self._extract_odds_from_html(m_html, m_pool)
                         m_src = "HTML_FALLBACK"
+                        if m_extracted:
+                            html_fallback_pools += 1
+                        m_note = f"HTTP200={m_dbg['http_200']},WS={m_dbg['ws_frames']}"
 
                     if m_extracted:
                         now_ts = self._now_hkt_str()
@@ -597,7 +755,10 @@ class HKJCOddsSnapshotScraper:
                                 "last_update": m_upd,
                                 "scraped_at_hkt": now_ts
                             })
-                        print(f"  -> 特別/過關 [{m_pool:<3}] 取得 {len(m_extracted):>3} 筆 ({m_src}) | Last Update: {m_upd or 'N/A'}")
+                        print(
+                            f"  -> 特別/過關 [{m_pool:<3}] 取得 {len(m_extracted):>3} 筆 ({m_src:<13} | {m_note}) "
+                            f"| Last Update: {m_upd or 'N/A'}"
+                        )
 
             browser.close()
 
@@ -606,12 +767,18 @@ class HKJCOddsSnapshotScraper:
         self._append_dedup_csv(all_odds, self.odds_csv, ODDS_COLUMNS, ["race_id", "pool", "combination", "last_update"])
         self._append_dedup_csv(all_turnovers, self.turnover_csv, TURNOVER_COLUMNS, ["race_id", "pool_name", "last_update"])
 
-        print("\n" + "=" * 80)
-        print(f"  快照儲存完成！")
-        print(f"  - 賽事條件檔 : {self.conditions_csv} (+{len(all_conditions)} 場)")
-        print(f"  - 全彩池賠率 : {self.odds_csv} (+{len(all_odds)} 筆)")
-        print(f"  - 彩池投注額 : {self.turnover_csv} (+{len(all_turnovers)} 筆)")
-        print("=" * 80)
+        total_pools = max(json_hit_pools + html_fallback_pools, 1)
+        json_pct = (json_hit_pools / total_pools) * 100.0
+
+        print("\n" + "=" * 86)
+        print("  HKJC 全彩池快照擷取與 GraphQL 命中除錯摘要")
+        print("=" * 86)
+        print(f"  - GraphQL / WS JSON 直接命中 : {json_hit_pools} 個彩池 ({json_pct:.1f}%)")
+        print(f"  - HTML DOM 渲染備援命中      : {html_fallback_pools} 個彩池 ({100.0 - json_pct:.1f}%)")
+        print(f"  - 賽事條件檔 ({self.conditions_csv}) : +{len(all_conditions)} 場")
+        print(f"  - 全彩池賠率 ({self.odds_csv})       : +{len(all_odds)} 筆")
+        print(f"  - 彩池投注額 ({self.turnover_csv})   : +{len(all_turnovers)} 筆")
+        print("=" * 86)
 
 
 if __name__ == "__main__":
