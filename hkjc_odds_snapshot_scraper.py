@@ -10,16 +10,26 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 
 
+# 全部可透過 GraphQL 獲得賠率的 21 個彩池
 CORE_TARGET_POOLS = {
-    "pla", "qin", "qpl", "tritop", "tcetop",
-    "fct", "fftop", "qtttop", "jkc", "tnc"
+    "win", "pla", "qin", "qpl",
+    "cwa", "cwb", "cwc", "iwn",
+    "fct",
+    "tri", "tritop", "tce", "tcetop",
+    "ff", "fftop", "qtt", "qtttop",
+    "dbl", "tbl",
+    "jkc", "tnc"
 }
 
 MULTI_LEG_POOLS = {"dbl", "tbl", "dt", "tt", "6up"}
 
 CORE_GRAPHQL_ODDS_TYPES = [
-    "PLA", "QIN", "QPL", "TRITOP", "TCETOP",
-    "FCT", "FFTOP", "QTTTOP"
+    "WIN", "PLA", "QIN", "QPL",
+    "CWA", "CWB", "CWC", "IWN",
+    "FCT",
+    "TRI", "TRITOP", "TCE", "TCETOP",
+    "FF", "FFTOP", "QTT", "QTTTOP",
+    "DBL", "TBL"
 ]
 
 ALL_GRAPHQL_ODDS_TYPES = [
@@ -456,23 +466,22 @@ class HKJCOddsSnapshotScraper:
         page.on("request", on_request)
         page.on("response", on_response)
         try:
+            # 訪問主要入口頁面以觸發所有 GraphQL Query 模板（含組合獨贏、保險獨贏、過關、騎練王）
             entry_paths = [
                 f"{self.base_url}/wp/{iso_date}/{venue}/1",
                 f"{self.base_url}/wpq/{iso_date}/{venue}/1",
+                f"{self.base_url}/cwa/{iso_date}/{venue}/1",
+                f"{self.base_url}/iwn/{iso_date}/{venue}/1",
                 f"{self.base_url}/tri/{iso_date}/{venue}/1",
+                f"{self.base_url}/dbl/{iso_date}/{venue}/1",
                 f"{self.base_url}/jkc/{iso_date}/{venue}/1",
                 f"{self.base_url}/tnc/{iso_date}/{venue}/1",
             ]
-            if pool_mode == "ALL":
-                entry_paths.extend([
-                    f"{self.base_url}/cwa/{iso_date}/{venue}/1",
-                    f"{self.base_url}/iwn/{iso_date}/{venue}/1",
-                ])
 
             for ep in entry_paths:
                 try:
                     page.goto(ep, wait_until="domcontentloaded", timeout=20000)
-                    page.wait_for_timeout(1200)
+                    page.wait_for_timeout(1100)
                     lu = self._extract_last_update(self._clean_text(page.inner_text("body")))
                     if lu:
                         page_last_updates.append(lu)
@@ -1166,14 +1175,15 @@ class HKJCOddsSnapshotScraper:
         existing_pool_pairs = {(o["race_id"], o["pool"]) for o in all_odds}
         existing_to_ids = {t["race_id"] for t in all_turnovers}
 
+        # 僅對必備核心場次頁面做未命中補抓（避免對不一定開放的 cwa/dbl 產生無謂等待）
         check_single_pages = [
             ("wp", "pla"),
             ("wpq", "qin"),
-            ("tri", "tritop" if pool_mode == "CORE" else "tri"),
-            ("tce", "tcetop" if pool_mode == "CORE" else "tce"),
+            ("tri", "tritop"),
+            ("tce", "tcetop"),
             ("fct", "fct"),
-            ("ff", "fftop" if pool_mode == "CORE" else "ff"),
-            ("qtt", "qtttop" if pool_mode == "CORE" else "qtt"),
+            ("ff", "fftop"),
+            ("qtt", "qtttop"),
         ]
 
         for r_no in race_nos:
@@ -1288,7 +1298,7 @@ class HKJCOddsSnapshotScraper:
 
         print("=" * 86)
         print(f"  HKJC 快照寫入完成 | 模式: {pool_mode} | 階段: {','.join(stages_summary)} | GQL={gql_cnt}, HTML={html_cnt}")
-        print(f"  彩池: {', '.join(pools_summary)}")
+        print(f"  已收錄彩池 ({len(pools_summary)} 個): {', '.join(pools_summary)}")
         print(f"  新增: 條件 {len(all_conditions)} 場 | 賠率 {len(all_odds)} 筆 | 投注額 {len(all_turnovers)} 項")
         print("=" * 86)
 
@@ -1381,7 +1391,6 @@ class HKJCOddsSnapshotScraper:
                     pool_mode=mode, stage_override="PRE"
                 )
 
-            # 等待全晚最後一場結束後一次過擷取全場 FINAL 最後賠率
             rem_final = (final_trig_dt - self._now_hk_dt()).total_seconds()
             if rem_final > 0:
                 print(f"\n[等待終盤] 距離全晚賽事結束後最終賠率擷取 ({final_trig_dt.strftime('%H:%M:%S')}) 還有 {int(rem_final)} 秒...")
