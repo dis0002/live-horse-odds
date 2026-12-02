@@ -3,6 +3,7 @@ import re
 import sys
 import json
 import time
+import argparse
 from datetime import datetime, timezone, timedelta
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -13,6 +14,8 @@ CORE_TARGET_POOLS = {
     "pla", "qin", "qpl", "tritop", "tcetop",
     "fct", "fftop", "qtttop", "jkc", "tnc"
 }
+
+MULTI_LEG_POOLS = {"dbl", "tbl", "dt", "tt", "6up"}
 
 CORE_GRAPHQL_ODDS_TYPES = [
     "PLA", "QIN", "QPL", "TRITOP", "TCETOP",
@@ -59,36 +62,57 @@ POOL_CODE_NORMALIZE = {
     "TNC": "tnc"
 }
 
-VALID_GOINGS = (
-    "GOOD TO FIRM", "GOOD TO YIELDING", "YIELDING TO SOFT",
-    "WET FAST", "WET SLOW", "GOOD", "FIRM", "YIELDING",
-    "SOFT", "HEAVY", "FAST", "SLOW"
-)
+GOING_ABBR = {
+    "GOOD TO FIRM": "GF",
+    "GOOD TO YIELDING": "GY",
+    "YIELDING TO SOFT": "YS",
+    "WET FAST": "WF",
+    "WET SLOW": "WS",
+    "GOOD": "G",
+    "FIRM": "F",
+    "YIELDING": "Y",
+    "SOFT": "S",
+    "HEAVY": "H",
+    "FAST": "FT",
+    "SLOW": "SL"
+}
+
+STATUS_ABBR = {
+    "DECLARED": "DECL",
+    "DEFINED": "DEF",
+    "CLOSED": "CLSD",
+    "FINAL": "FIN",
+    "UNAVAILABLE": "UNAVBL",
+    "ABANDONED": "ABAND",
+    "INTERIM": "INTRM"
+}
+
+VALID_GOINGS = tuple(GOING_ABBR.keys())
 
 CONDITION_COLUMNS = [
     "race_id", "race_date", "venue", "race_no",
-    "date_short", "day_of_week", "post_time", "race_status",
-    "race_class", "cla_code", "rating_type",
+    "post_time", "race_status",
+    "race_class", "rating_type",
     "distance_m", "surface", "course",
     "going", "penetrometer", "penetrometer_time", "hammer", "hammer_time",
     "wagering_field_size", "judge_signs",
     "jackpot_info", "est_dividend_info", "comingle_status",
     "change_histories", "meeting_total_investment",
-    "race_name", "last_update", "scraped_at_hkt"
+    "last_update", "scraped_at_hkt"
 ]
 
 ODDS_COLUMNS = [
-    "race_id", "race_date", "venue", "race_no", "leg_races",
+    "race_id", "leg_races",
     "snapshot_stage", "minutes_to_post",
     "pool", "combination", "contestant_name", "group_members", "odds_or_value",
-    "pool_status", "sell_status",
+    "status",
     "source_type", "last_update", "scraped_at_hkt"
 ]
 
 TURNOVER_COLUMNS = [
-    "race_id", "race_date", "venue", "race_no", "leg_races",
+    "race_id", "leg_races",
     "snapshot_stage", "minutes_to_post",
-    "pool_code", "pool_name", "turnover_hkd",
+    "pool_code", "turnover_hkd",
     "jackpot_hkd", "est_dividend_hkd",
     "sell_status", "comingle_status",
     "source_type", "last_update", "scraped_at_hkt"
@@ -99,7 +123,7 @@ class HKJCOddsSnapshotScraper:
     def __init__(
         self,
         headless=True,
-        delay_sec=0.5,
+        delay_sec=0.4,
         conditions_csv="hkjc_race_conditions.csv",
         odds_csv="hkjc_all_pool_odds.csv",
         turnover_csv="hkjc_pool_turnover.csv"
@@ -131,6 +155,31 @@ class HKJCOddsSnapshotScraper:
         s = str(date_input).strip().replace("/", "-")
         dt = datetime.strptime(s, "%Y-%m-%d")
         return dt.strftime("%Y-%m-%d")
+
+    @staticmethod
+    def _abbr_status(raw_st):
+        if not raw_st:
+            return ""
+        up = str(raw_st).strip().upper()
+        return STATUS_ABBR.get(up, up)
+
+    @staticmethod
+    def _abbr_going(raw_g):
+        if not raw_g:
+            return ""
+        up = str(raw_g).strip().upper()
+        return GOING_ABBR.get(up, up)
+
+    @staticmethod
+    def _abbr_surface(raw_s):
+        if not raw_s:
+            return ""
+        up = str(raw_s).strip().upper()
+        if "ALL WEATHER" in up or up in ("AWT", "A"):
+            return "A"
+        if "TURF" in up or up == "T":
+            return "T"
+        return up
 
     @staticmethod
     def _extract_last_update(text):
@@ -192,32 +241,34 @@ class HKJCOddsSnapshotScraper:
         else:
             diff_min = None
 
-        if ov_up in ("EARLY", "PRE_RACE", "FINAL"):
-            return ov_up, mins_to_post
+        stage_map = {
+            "EARLY": "E", "E": "E",
+            "PRE_RACE": "PRE", "PRE": "PRE",
+            "FINAL": "FIN", "FIN": "FIN"
+        }
+        if ov_up in stage_map:
+            return stage_map[ov_up], mins_to_post
 
-        if st_up in ("CLOSED", "FINAL", "PAY", "INTERIM", "ABANDONED", "VOID"):
-            return "FINAL", mins_to_post
+        if st_up in ("CLOSED", "CLSD", "FINAL", "FIN", "PAY", "INTERIM", "INTRM", "ABANDONED", "ABAND", "VOID"):
+            return "FIN", mins_to_post
 
         if diff_min is not None:
             if diff_min >= 0:
-                return "FINAL", mins_to_post
-            elif diff_min >= -60.0:
-                return "PRE_RACE", mins_to_post
+                return "FIN", mins_to_post
+            elif diff_min >= -45.0:
+                return "PRE", mins_to_post
             else:
-                return "EARLY", mins_to_post
+                return "E", mins_to_post
 
-        return "PRE_RACE", mins_to_post
+        return "PRE", mins_to_post
 
     def _parse_race_conditions_html(self, body_text, iso_date, venue, race_no, last_update):
-        dt_obj = datetime.strptime(iso_date, "%Y-%m-%d")
         record = {c: "" for c in CONDITION_COLUMNS}
         record.update({
             "race_id": f"{iso_date.replace('-', '')}_{venue}_R{race_no:02d}",
             "race_date": iso_date,
             "venue": venue,
             "race_no": race_no,
-            "date_short": dt_obj.strftime("%d/%m"),
-            "day_of_week": dt_obj.strftime("%a").upper(),
             "last_update": last_update or self._now_hk_short_ts(),
             "scraped_at_hkt": self._now_hkt_str()
         })
@@ -238,13 +289,9 @@ class HKJCOddsSnapshotScraper:
         )
 
         if cond_pattern:
-            record["date_short"] = cond_pattern.group(1).strip()
-            record["day_of_week"] = cond_pattern.group(2).strip().upper()
             record["post_time"] = cond_pattern.group(3).strip()
             tail_str = cond_pattern.group(4).strip()
-
             parts = [p.strip() for p in tail_str.split(",") if p.strip()]
-            remaining_parts = []
 
             for p in parts:
                 p_up = p.upper().strip()
@@ -253,25 +300,16 @@ class HKJCOddsSnapshotScraper:
                 elif re.match(r'^\d{3,4}\s*M$', p_up):
                     record["distance_m"] = re.sub(r'[^\d]', '', p)
                 elif p_up in ("TURF", "ALL WEATHER TRACK", "ALL WEATHER", "AWT"):
-                    record["surface"] = "AWT" if ("WEATHER" in p_up or p_up == "AWT") else "TURF"
+                    record["surface"] = self._abbr_surface(p_up)
                 elif "COURSE" in p_up or re.match(r'^"?[A-C](?:\+\d)?"?$', p_up):
                     record["course"] = p.replace('"', '').replace("Course", "").replace("course", "").strip().upper()
                 elif p_up in VALID_GOINGS:
-                    record["going"] = p_up
+                    record["going"] = self._abbr_going(p_up)
                 else:
-                    matched_g = None
                     for g_kw in VALID_GOINGS:
-                        if p_up.endswith(" " + g_kw):
-                            matched_g = g_kw
-                            p = p[:-(len(g_kw))].strip(" ,-")
+                        if p_up.endswith(" " + g_kw) and not record["going"]:
+                            record["going"] = self._abbr_going(g_kw)
                             break
-                    if matched_g and not record["going"]:
-                        record["going"] = matched_g
-                    if p:
-                        remaining_parts.append(p)
-
-            if remaining_parts:
-                record["race_name"] = ", ".join(remaining_parts)
 
         return record
 
@@ -281,7 +319,6 @@ class HKJCOddsSnapshotScraper:
           id
           no
           status
-          raceName_en
           postTime
           distance
           wageringFieldSize
@@ -289,7 +326,6 @@ class HKJCOddsSnapshotScraper:
           ratingType
           raceTrack { description_en }
           raceCourse { description_en displayCode }
-          claCode
           raceClass_en
           judgeSigns { value_en }
         }
@@ -300,9 +336,6 @@ class HKJCOddsSnapshotScraper:
             venueCode
             date
             totalNumberOfRace
-            currentNumberOfRace
-            dateOfWeek
-            meetingType
             totalInvestment
             races {
               ...raceFragment
@@ -426,17 +459,20 @@ class HKJCOddsSnapshotScraper:
             entry_paths = [
                 f"{self.base_url}/wp/{iso_date}/{venue}/1",
                 f"{self.base_url}/wpq/{iso_date}/{venue}/1",
+                f"{self.base_url}/tri/{iso_date}/{venue}/1",
                 f"{self.base_url}/jkc/{iso_date}/{venue}/1",
                 f"{self.base_url}/tnc/{iso_date}/{venue}/1",
             ]
             if pool_mode == "ALL":
-                entry_paths.append(f"{self.base_url}/cwa/{iso_date}/{venue}/1")
-                entry_paths.append(f"{self.base_url}/iwn/{iso_date}/{venue}/1")
+                entry_paths.extend([
+                    f"{self.base_url}/cwa/{iso_date}/{venue}/1",
+                    f"{self.base_url}/iwn/{iso_date}/{venue}/1",
+                ])
 
             for ep in entry_paths:
                 try:
                     page.goto(ep, wait_until="domcontentloaded", timeout=20000)
-                    page.wait_for_timeout(1300)
+                    page.wait_for_timeout(1200)
                     lu = self._extract_last_update(self._clean_text(page.inner_text("body")))
                     if lu:
                         page_last_updates.append(lu)
@@ -449,21 +485,19 @@ class HKJCOddsSnapshotScraper:
         replayed_count = 0
         seen_signatures = set()
 
-        for cap in captured_requests:
-            payload = cap["payload"]
-            if not isinstance(payload, dict):
-                continue
-            variables = payload.get("variables")
+        def expand_single_gql_item(item):
+            if not isinstance(item, dict):
+                return None
+            variables = item.get("variables")
             if not isinstance(variables, dict):
-                continue
-
-            op_name = str(payload.get("operationName") or "")
+                return None
+            op_name = str(item.get("operationName") or "")
             sig = f"{op_name}_{sorted(list(variables.keys()))}"
             if sig in seen_signatures:
-                continue
+                return None
             seen_signatures.add(sig)
 
-            if "oddsTypes" in variables or "raceNo" in variables or "raceNumbers" in variables or "instNo" in variables:
+            if any(k in variables for k in ("oddsTypes", "raceNo", "raceNumbers", "instNo")):
                 mod_vars = json.loads(json.dumps(variables))
                 if "oddsTypes" in mod_vars and isinstance(mod_vars["oddsTypes"], list):
                     existing_upper = {str(x).upper() for x in mod_vars["oddsTypes"]}
@@ -473,40 +507,53 @@ class HKJCOddsSnapshotScraper:
                     mod_vars["raceNumbers"] = list(range(1, 12))
                 if "raceNo" in mod_vars:
                     mod_vars.pop("raceNo", None)
-
-                mod_payload = {
-                    "operationName": payload.get("operationName"),
-                    "query": payload.get("query"),
+                return {
+                    "operationName": item.get("operationName"),
+                    "query": item.get("query"),
                     "variables": mod_vars
                 }
-                req_headers = {
-                    "content-type": "application/json",
-                    "accept": "application/json",
-                    "origin": "https://bet.hkjc.com",
-                    "referer": "https://bet.hkjc.com/"
-                }
-                for hk, hv in cap["headers"].items():
-                    if hk.lower().startswith("x-") or hk.lower() in ("authorization", "apollographql-client-name", "apollographql-client-version"):
-                        req_headers[hk] = hv
+            return None
 
-                try:
-                    r = page.context.request.post(cap["url"], headers=req_headers, data=mod_payload, timeout=20000)
-                    if r.status == 200:
-                        j_data = r.json()
-                        if j_data and "errors" not in j_data:
-                            captured_responses.append(j_data)
-                            replayed_count += 1
-                except Exception:
-                    pass
+        for cap in captured_requests:
+            raw_payload = cap["payload"]
+            is_batch_list = isinstance(raw_payload, list)
+            items = raw_payload if is_batch_list else [raw_payload]
+
+            mod_items = []
+            for it in items:
+                expanded = expand_single_gql_item(it)
+                if expanded:
+                    mod_items.append(expanded)
+
+            if not mod_items:
+                continue
+
+            send_body = mod_items if is_batch_list else mod_items[0]
+            req_headers = {
+                "content-type": "application/json",
+                "accept": "application/json",
+                "origin": "https://bet.hkjc.com",
+                "referer": "https://bet.hkjc.com/"
+            }
+            for hk, hv in cap["headers"].items():
+                if hk.lower().startswith("x-") or hk.lower() in ("authorization", "apollographql-client-name", "apollographql-client-version"):
+                    req_headers[hk] = hv
+
+            try:
+                r = page.context.request.post(cap["url"], headers=req_headers, data=send_body, timeout=20000)
+                if r.status == 200:
+                    j_data = r.json()
+                    if j_data:
+                        captured_responses.append(j_data)
+                        replayed_count += 1
+            except Exception:
+                pass
 
         fallback_last_upd = page_last_updates[-1] if page_last_updates else self._now_hk_short_ts()
         return captured_responses, replayed_count, fallback_last_upd
 
     @staticmethod
     def _extract_group_members_str(od_dict):
-        """
-        提取組合獨贏 (CWA/CWB/CWC) 的分組成員馬號列表或分組名稱。
-        """
         for mk in ("runners", "members", "horses", "selections", "runnerNos"):
             val = od_dict.get(mk)
             if isinstance(val, list) and val:
@@ -528,7 +575,6 @@ class HKJCOddsSnapshotScraper:
         self, json_list, iso_date, venue, pool_mode="CORE",
         target_race_nos=None, fallback_last_upd="", stage_override="AUTO"
     ):
-        dt_obj = datetime.strptime(iso_date, "%Y-%m-%d")
         now_ts = self._now_hkt_str()
 
         cond_map = {}
@@ -552,7 +598,14 @@ class HKJCOddsSnapshotScraper:
             "changes_by_race": {}
         }
 
-        for payload in json_list:
+        flat_payloads = []
+        for p in json_list:
+            if isinstance(p, list):
+                flat_payloads.extend(p)
+            elif isinstance(p, dict):
+                flat_payloads.append(p)
+
+        for payload in flat_payloads:
             rms = ((payload or {}).get("data") or {}).get("raceMeetings") or []
             for rm in rms:
                 if str(rm.get("venueCode") or "").upper() != venue:
@@ -572,7 +625,7 @@ class HKJCOddsSnapshotScraper:
 
                 for ob in (rm.get("obSt") or []):
                     legs = ((ob.get("leg") or {}).get("races") or [])
-                    c_st = str(ob.get("comingleStatus") or "")
+                    c_st = self._abbr_status(ob.get("comingleStatus"))
                     for r_idx in legs:
                         if str(r_idx).isdigit() and c_st:
                             meeting_meta["comingle_by_race"][int(r_idx)] = c_st
@@ -609,6 +662,11 @@ class HKJCOddsSnapshotScraper:
                 return False
             up = val_str.upper()
             return bool(re.match(r"^\d+(\.\d+)?$", up)) or up in ("SCR", "REF")
+
+        def format_leg_for_pool(pool_code, leg_str):
+            if pool_code in MULTI_LEG_POOLS and "-" in str(leg_str):
+                return str(leg_str)
+            return ""
 
         def walk(node, cur_race_no=None, cur_pool=None, cur_upd="", cur_leg_str=""):
             if isinstance(node, dict):
@@ -649,7 +707,7 @@ class HKJCOddsSnapshotScraper:
                         break
 
                 # 1. 提取賽事條件
-                if cur_race_no and ("raceName_en" in node or "distance" in node or "go_en" in node):
+                if cur_race_no and ("distance" in node or "go_en" in node or "postTime" in node):
                     if not target_race_nos or cur_race_no in target_race_nos:
                         r_id = f"{iso_date.replace('-', '')}_{venue}_R{cur_race_no:02d}"
                         post_raw = str(node.get("postTime") or "")
@@ -667,16 +725,16 @@ class HKJCOddsSnapshotScraper:
 
                         if post_hhmm:
                             race_post_time_map[cur_race_no] = post_hhmm
-                        r_status = str(node.get("status") or "").strip().upper()
+                        r_status = self._abbr_status(node.get("status"))
                         if r_status:
                             race_status_map[cur_race_no] = r_status
 
                         track_desc = ""
                         if isinstance(node.get("raceTrack"), dict):
-                            track_desc = str(node["raceTrack"].get("description_en") or "").upper()
+                            track_desc = str(node["raceTrack"].get("description_en") or "")
                         elif node.get("track_en"):
-                            track_desc = str(node.get("track_en") or "").upper()
-                        surface = "AWT" if ("ALL WEATHER" in track_desc or "AWT" in track_desc) else ("TURF" if track_desc else "")
+                            track_desc = str(node.get("track_en") or "")
+                        surface = self._abbr_surface(track_desc)
 
                         course_raw = ""
                         if isinstance(node.get("raceCourse"), dict):
@@ -684,7 +742,7 @@ class HKJCOddsSnapshotScraper:
                         elif node.get("course_en"):
                             course_raw = str(node.get("course_en") or "").replace('"', '').replace("Course", "").strip().upper()
 
-                        going_raw = str(node.get("go_en") or "").strip().upper()
+                        going_raw = self._abbr_going(node.get("go_en"))
                         js_list = [j.get("value_en", "") for j in (node.get("judgeSigns") or []) if isinstance(j, dict) and j.get("value_en")]
 
                         prev = cond_map.get(r_id, {})
@@ -693,12 +751,9 @@ class HKJCOddsSnapshotScraper:
                             "race_date": iso_date,
                             "venue": venue,
                             "race_no": cur_race_no,
-                            "date_short": dt_obj.strftime("%d/%m"),
-                            "day_of_week": dt_obj.strftime("%a").upper(),
                             "post_time": post_hhmm or prev.get("post_time", ""),
                             "race_status": r_status or prev.get("race_status", ""),
                             "race_class": str(node.get("raceClass_en") or prev.get("race_class", "")).strip(),
-                            "cla_code": str(node.get("claCode") or prev.get("cla_code", "")).strip(),
                             "rating_type": str(node.get("ratingType") or prev.get("rating_type", "")).strip(),
                             "distance_m": str(node.get("distance") or prev.get("distance_m", "")).strip(),
                             "surface": surface or prev.get("surface", ""),
@@ -715,12 +770,11 @@ class HKJCOddsSnapshotScraper:
                             "comingle_status": meeting_meta["comingle_by_race"].get(cur_race_no, ""),
                             "change_histories": " | ".join(meeting_meta["changes_by_race"].get(cur_race_no, [])),
                             "meeting_total_investment": meeting_meta["meeting_total_investment"],
-                            "race_name": str(node.get("raceName_en") or prev.get("race_name", "")).strip(),
                             "last_update": cur_upd or prev.get("last_update", ""),
                             "scraped_at_hkt": now_ts
                         }
 
-                # 2. 提取彩池投注額 (含 CWA/CWB/CWC/IWN/TT/SixUP)
+                # 2. 提取彩池投注額
                 to_raw = (
                     node.get("investment") if node.get("investment") is not None else (
                         node.get("turnover") if node.get("turnover") is not None else (
@@ -738,30 +792,29 @@ class HKJCOddsSnapshotScraper:
                             p_label = str(node.get("oddsType") or node.get("poolName") or node.get("name") or cur_pool).upper()
                             p_code_norm = self._norm_pool_name(p_label, cur_pool or p_label.lower())
                             jp_v, ed_v = meeting_meta["jp_detail_by_race_pool"].get((use_r, p_label), ("", ""))
+                            s_st = self._abbr_status(node.get("sellStatus") or node.get("status"))
                             turnover_rows.append({
-                                "race_id": r_id, "race_date": iso_date, "venue": venue, "race_no": use_r,
-                                "leg_races": cur_leg_str or str(use_r),
+                                "race_id": r_id,
+                                "leg_races": format_leg_for_pool(p_code_norm, cur_leg_str),
                                 "snapshot_stage": "", "minutes_to_post": "",
                                 "pool_code": p_code_norm,
-                                "pool_name": p_label,
                                 "turnover_hkd": float(to_clean),
                                 "jackpot_hkd": jp_v or "",
                                 "est_dividend_hkd": ed_v or "",
-                                "sell_status": str(node.get("sellStatus") or node.get("status") or ""),
+                                "sell_status": s_st,
                                 "comingle_status": meeting_meta["comingle_by_race"].get(use_r, ""),
-                                "source_type": "BATCH_GRAPHQL",
+                                "source_type": "GQL",
                                 "last_update": cur_upd,
                                 "scraped_at_hkt": now_ts
                             })
 
-                # 3. 提取 oddsNodes 列表 (含 CWA/CWB/CWC/IWN/TT/SixUP/pmPools/foPools)
+                # 3. 提取 oddsNodes 列表
                 if isinstance(node.get("oddsNodes"), list):
                     use_r = cur_race_no or 1
                     is_jt_pool = cur_pool in ("jkc", "tnc")
                     if (is_jt_pool or not target_race_nos or use_r in target_race_nos) and cur_pool and self._is_pool_allowed(cur_pool, pool_mode):
                         r_id = f"{iso_date.replace('-', '')}_{venue}_R{use_r:02d}"
-                        p_st = str(node.get("status") or "")
-                        s_st = str(node.get("sellStatus") or "")
+                        st_combined = self._abbr_status(node.get("sellStatus") or node.get("status"))
                         for od in node["oddsNodes"]:
                             if not isinstance(od, dict):
                                 continue
@@ -779,14 +832,14 @@ class HKJCOddsSnapshotScraper:
                             g_members = self._extract_group_members_str(od) if cur_pool in ("cwa", "cwb", "cwc") else ""
                             if comb is not None and is_valid_odds(ov):
                                 odds_rows.append({
-                                    "race_id": r_id, "race_date": iso_date, "venue": venue, "race_no": use_r,
-                                    "leg_races": cur_leg_str or str(use_r),
+                                    "race_id": r_id,
+                                    "leg_races": format_leg_for_pool(cur_pool, cur_leg_str),
                                     "snapshot_stage": "", "minutes_to_post": "",
                                     "pool": cur_pool, "combination": str(comb).strip().replace(",", "-"),
                                     "contestant_name": c_name, "group_members": g_members,
                                     "odds_or_value": ov,
-                                    "pool_status": p_st, "sell_status": s_st,
-                                    "source_type": "BATCH_GRAPHQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
+                                    "status": st_combined,
+                                    "source_type": "GQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
                                 })
 
                 # 4. 提取 foPools (JKC / TNC) 選項節點
@@ -795,8 +848,7 @@ class HKJCOddsSnapshotScraper:
                         if isinstance(node.get(list_key), list):
                             use_r = cur_race_no or 1
                             r_id = f"{iso_date.replace('-', '')}_{venue}_R{use_r:02d}"
-                            p_st = str(node.get("status") or "")
-                            s_st = str(node.get("sellStatus") or "")
+                            st_combined = self._abbr_status(node.get("sellStatus") or node.get("status"))
                             for item in node[list_key]:
                                 if not isinstance(item, dict):
                                     continue
@@ -823,14 +875,14 @@ class HKJCOddsSnapshotScraper:
                                 ).strip()
                                 if comb is not None and is_valid_odds(ov):
                                     odds_rows.append({
-                                        "race_id": r_id, "race_date": iso_date, "venue": venue, "race_no": use_r,
-                                        "leg_races": str(use_r),
+                                        "race_id": r_id,
+                                        "leg_races": "",
                                         "snapshot_stage": "", "minutes_to_post": "",
                                         "pool": cur_pool, "combination": str(comb).strip(),
                                         "contestant_name": c_name, "group_members": "",
                                         "odds_or_value": ov,
-                                        "pool_status": p_st, "sell_status": s_st,
-                                        "source_type": "BATCH_GRAPHQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
+                                        "status": st_combined,
+                                        "source_type": "GQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
                                     })
 
                 # 5. 提取一般賽事 runners 獨贏/位置/保險獨贏
@@ -843,33 +895,16 @@ class HKJCOddsSnapshotScraper:
                         w_val = self._unwrap_scalar(node.get("winOdds"))
                         p_val = self._unwrap_scalar(node.get("plaOdds") if node.get("plaOdds") is not None else node.get("placeOdds"))
                         i_val = self._unwrap_scalar(node.get("iwnOdds"))
-                        if is_valid_odds(w_val) and self._is_pool_allowed("win", pool_mode):
-                            odds_rows.append({
-                                "race_id": r_id, "race_date": iso_date, "venue": venue, "race_no": use_r,
-                                "leg_races": str(use_r),
-                                "snapshot_stage": "", "minutes_to_post": "",
-                                "pool": "win", "combination": h_no, "contestant_name": "", "group_members": "",
-                                "odds_or_value": w_val, "pool_status": "", "sell_status": "",
-                                "source_type": "BATCH_GRAPHQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
-                            })
-                        if is_valid_odds(p_val) and self._is_pool_allowed("pla", pool_mode):
-                            odds_rows.append({
-                                "race_id": r_id, "race_date": iso_date, "venue": venue, "race_no": use_r,
-                                "leg_races": str(use_r),
-                                "snapshot_stage": "", "minutes_to_post": "",
-                                "pool": "pla", "combination": h_no, "contestant_name": "", "group_members": "",
-                                "odds_or_value": p_val, "pool_status": "", "sell_status": "",
-                                "source_type": "BATCH_GRAPHQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
-                            })
-                        if is_valid_odds(i_val) and self._is_pool_allowed("iwn", pool_mode):
-                            odds_rows.append({
-                                "race_id": r_id, "race_date": iso_date, "venue": venue, "race_no": use_r,
-                                "leg_races": str(use_r),
-                                "snapshot_stage": "", "minutes_to_post": "",
-                                "pool": "iwn", "combination": h_no, "contestant_name": "", "group_members": "",
-                                "odds_or_value": i_val, "pool_status": "", "sell_status": "",
-                                "source_type": "BATCH_GRAPHQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
-                            })
+                        for p_code, val in (("win", w_val), ("pla", p_val), ("iwn", i_val)):
+                            if is_valid_odds(val) and self._is_pool_allowed(p_code, pool_mode):
+                                odds_rows.append({
+                                    "race_id": r_id,
+                                    "leg_races": "",
+                                    "snapshot_stage": "", "minutes_to_post": "",
+                                    "pool": p_code, "combination": h_no, "contestant_name": "", "group_members": "",
+                                    "odds_or_value": val, "status": "",
+                                    "source_type": "GQL", "last_update": cur_upd, "scraped_at_hkt": now_ts
+                                })
 
                 for v in node.values():
                     walk(v, cur_race_no=cur_race_no, cur_pool=cur_pool, cur_upd=cur_upd, cur_leg_str=cur_leg_str)
@@ -878,7 +913,7 @@ class HKJCOddsSnapshotScraper:
                 for elem in node:
                     walk(elem, cur_race_no=cur_race_no, cur_pool=cur_pool, cur_upd=cur_upd, cur_leg_str=cur_leg_str)
 
-        for payload in json_list:
+        for payload in flat_payloads:
             walk(payload)
 
         global_upd = (
@@ -888,11 +923,15 @@ class HKJCOddsSnapshotScraper:
             or self._now_hk_short_ts()
         )
 
+        def parse_rno_from_id(rid):
+            m = re.search(r"_R(\d+)$", str(rid))
+            return int(m.group(1)) if m else 1
+
         for row in odds_rows:
-            r_no = row["race_no"]
+            r_no = parse_rno_from_id(row["race_id"])
             if not row["last_update"]:
                 row["last_update"] = race_latest_upd_map.get(r_no) or global_upd
-            st_check = row["sell_status"] or row["pool_status"] or race_status_map.get(r_no, "")
+            st_check = row["status"] or race_status_map.get(r_no, "")
             stage, mins = self._compute_stage_and_minutes(
                 iso_date, race_post_time_map.get(r_no, ""), st_check, stage_override=stage_override
             )
@@ -900,7 +939,7 @@ class HKJCOddsSnapshotScraper:
             row["minutes_to_post"] = mins
 
         for row in turnover_rows:
-            r_no = row["race_no"]
+            r_no = parse_rno_from_id(row["race_id"])
             if not row["last_update"]:
                 row["last_update"] = race_latest_upd_map.get(r_no) or global_upd
             st_check = row["sell_status"] or race_status_map.get(r_no, "")
@@ -1021,7 +1060,7 @@ class HKJCOddsSnapshotScraper:
                         try:
                             val = float(num_str)
                             if val >= 100:
-                                turnover_rows.append((label, val, "HTML_FALLBACK"))
+                                turnover_rows.append((label, val, "HTML"))
                         except ValueError:
                             pass
         seen = set()
@@ -1083,13 +1122,184 @@ class HKJCOddsSnapshotScraper:
 
         merged.to_csv(csv_path, index=False, encoding="utf-8-sig")
 
+    def _detect_venue(self, page, iso_date, venue_override=None):
+        if venue_override and venue_override.strip().upper() in ("ST", "HV"):
+            return venue_override.strip().upper()
+        for cand in ("ST", "HV"):
+            page.goto(f"{self.base_url}/wp/{iso_date}/{cand}/1", wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(1300)
+            txt = self._clean_text(page.inner_text("body")).upper()
+            if "RACE 1" in txt and ("WIN" in txt or "PLACE" in txt) and "NO RACE" not in txt:
+                return cand
+        return None
+
+    def _run_single_capture(self, page, iso_date, venue, target_race_nos=None, pool_mode="CORE", stage_override="AUTO"):
+        captured_jsons, replayed_cnt, fb_last_upd = self._capture_and_replay_all_pools(
+            page, iso_date, venue, pool_mode=pool_mode
+        )
+        detected_races, all_conditions, all_odds, all_turnovers, post_time_map, status_map = self._parse_all_captured_json_tree(
+            captured_jsons, iso_date, venue, pool_mode=pool_mode,
+            target_race_nos=target_race_nos, fallback_last_upd=fb_last_upd, stage_override=stage_override
+        )
+
+        if target_race_nos:
+            race_nos = target_race_nos
+        elif detected_races:
+            race_nos = detected_races
+        else:
+            race_nos = []
+            for r_no in range(1, 12):
+                page.goto(f"{self.base_url}/wp/{iso_date}/{venue}/{r_no}", wait_until="domcontentloaded", timeout=15000)
+                page.wait_for_timeout(1000)
+                txt = self._clean_text(page.inner_text("body")).upper()
+                if f"RACE {r_no}" in txt and ("WIN" in txt or "PLACE" in txt):
+                    race_nos.append(r_no)
+                elif r_no >= 8:
+                    break
+
+        print(
+            f"[批次結果] 重放 {replayed_cnt} 次查詢 | 覆蓋場次: {race_nos} | "
+            f"條件 {len(all_conditions)} 場、賠率 {len(all_odds)} 筆、投注額 {len(all_turnovers)} 項"
+        )
+
+        existing_cond_ids = {c["race_id"] for c in all_conditions}
+        existing_pool_pairs = {(o["race_id"], o["pool"]) for o in all_odds}
+        existing_to_ids = {t["race_id"] for t in all_turnovers}
+
+        check_single_pages = [
+            ("wp", "pla"),
+            ("wpq", "qin"),
+            ("tri", "tritop" if pool_mode == "CORE" else "tri"),
+            ("tce", "tcetop" if pool_mode == "CORE" else "tce"),
+            ("fct", "fct"),
+            ("ff", "fftop" if pool_mode == "CORE" else "ff"),
+            ("qtt", "qtttop" if pool_mode == "CORE" else "qtt"),
+        ]
+
+        for r_no in race_nos:
+            race_id = f"{iso_date.replace('-', '')}_{venue}_R{r_no:02d}"
+
+            for page_slug, expected_sub in check_single_pages:
+                need_cond = (page_slug == "wp" and race_id not in existing_cond_ids)
+                need_odds = ((race_id, expected_sub) not in existing_pool_pairs)
+
+                if not need_cond and not need_odds:
+                    continue
+
+                url = f"{self.base_url}/{page_slug}/{iso_date}/{venue}/{r_no}"
+                sniffed, html, body_text, last_upd = self._visit_page_with_json_sniffer(page, url, wait_ms=1300)
+
+                if need_cond:
+                    cond_rec = self._parse_race_conditions_html(body_text, iso_date, venue, r_no, last_upd)
+                    all_conditions.append(cond_rec)
+                    existing_cond_ids.add(race_id)
+                    if cond_rec["post_time"]:
+                        post_time_map[r_no] = cond_rec["post_time"]
+
+                if need_odds:
+                    _, _, extra_odds, extra_to, _, _ = self._parse_all_captured_json_tree(
+                        sniffed, iso_date, venue, pool_mode=pool_mode,
+                        target_race_nos=[r_no], fallback_last_upd=last_upd, stage_override=stage_override
+                    )
+                    if extra_odds:
+                        all_odds.extend(extra_odds)
+                    else:
+                        extracted = self._extract_odds_from_html(html, page_slug)
+                        now_ts = self._now_hkt_str()
+                        stage, mins = self._compute_stage_and_minutes(
+                            iso_date, post_time_map.get(r_no, ""), status_map.get(r_no, ""), stage_override=stage_override
+                        )
+                        for sub_pool, comb, c_name, g_mem, val in extracted:
+                            if self._is_pool_allowed(sub_pool, pool_mode):
+                                all_odds.append({
+                                    "race_id": race_id,
+                                    "leg_races": "",
+                                    "snapshot_stage": stage, "minutes_to_post": mins,
+                                    "pool": sub_pool, "combination": comb, "contestant_name": c_name,
+                                    "group_members": g_mem, "odds_or_value": val,
+                                    "status": "",
+                                    "source_type": "HTML", "last_update": last_upd, "scraped_at_hkt": now_ts
+                                })
+                    all_turnovers.extend(extra_to)
+                    time.sleep(self.delay_sec)
+
+            if race_id not in existing_to_ids:
+                to_url = f"{self.base_url}/turnover/{iso_date}/{venue}/{r_no}"
+                _, to_html, to_text, _ = self._visit_page_with_json_sniffer(page, to_url, wait_ms=1000)
+                to_upd = self._extract_last_update(to_text) or self._now_hk_short_ts()
+                to_items = self._extract_turnover_from_html(to_html)
+                now_ts = self._now_hkt_str()
+                stage, mins = self._compute_stage_and_minutes(
+                    iso_date, post_time_map.get(r_no, ""), status_map.get(r_no, ""), stage_override=stage_override
+                )
+                for p_name, amt, src_type in to_items:
+                    p_norm = self._norm_pool_name(p_name, p_name.lower())
+                    all_turnovers.append({
+                        "race_id": race_id,
+                        "leg_races": "",
+                        "snapshot_stage": stage, "minutes_to_post": mins,
+                        "pool_code": p_norm, "turnover_hkd": amt,
+                        "jackpot_hkd": "", "est_dividend_hkd": "",
+                        "sell_status": "", "comingle_status": "",
+                        "source_type": src_type, "last_update": to_upd, "scraped_at_hkt": now_ts
+                    })
+
+        first_r = race_nos[0] if race_nos else 1
+        first_race_id = f"{iso_date.replace('-', '')}_{venue}_R{first_r:02d}"
+        captured_pools_set = {o["pool"] for o in all_odds}
+
+        for sp_pool in ("jkc", "tnc"):
+            if sp_pool not in captured_pools_set:
+                sp_url = f"{self.base_url}/{sp_pool}/{iso_date}/{venue}/{first_r}"
+                sp_sniffed, sp_html, sp_text, _ = self._visit_page_with_json_sniffer(page, sp_url, wait_ms=1300)
+                if "NO INFORMATION" not in sp_text.upper() and "NOT AVAILABLE" not in sp_text.upper():
+                    sp_upd = self._extract_last_update(sp_text) or self._now_hk_short_ts()
+                    _, _, sp_odds, _, _, _ = self._parse_all_captured_json_tree(
+                        sp_sniffed, iso_date, venue, pool_mode=pool_mode,
+                        target_race_nos=[first_r], fallback_last_upd=sp_upd, stage_override=stage_override
+                    )
+                    if sp_odds:
+                        all_odds.extend(sp_odds)
+                    else:
+                        sp_extracted = self._extract_odds_from_html(sp_html, sp_pool)
+                        now_ts = self._now_hkt_str()
+                        stage, mins = self._compute_stage_and_minutes(
+                            iso_date, post_time_map.get(first_r, ""), status_map.get(first_r, ""), stage_override=stage_override
+                        )
+                        for sub_pool, comb, c_name, g_mem, val in sp_extracted:
+                            all_odds.append({
+                                "race_id": first_race_id,
+                                "leg_races": "",
+                                "snapshot_stage": stage, "minutes_to_post": mins,
+                                "pool": sub_pool, "combination": comb, "contestant_name": c_name,
+                                "group_members": g_mem, "odds_or_value": val,
+                                "status": "",
+                                "source_type": "HTML", "last_update": sp_upd, "scraped_at_hkt": now_ts
+                            })
+
+        self._append_dedup_csv(all_conditions, self.conditions_csv, CONDITION_COLUMNS, ["race_id"])
+        self._append_dedup_csv(all_odds, self.odds_csv, ODDS_COLUMNS, ["race_id", "leg_races", "pool", "combination", "snapshot_stage"])
+        self._append_dedup_csv(all_turnovers, self.turnover_csv, TURNOVER_COLUMNS, ["race_id", "leg_races", "pool_code", "snapshot_stage"])
+
+        gql_cnt = sum(1 for x in all_odds if x.get("source_type") == "GQL")
+        html_cnt = sum(1 for x in all_odds if x.get("source_type") == "HTML")
+        pools_summary = sorted(list({x["pool"] for x in all_odds}))
+        stages_summary = sorted(list({x["snapshot_stage"] for x in all_odds}))
+
+        print("=" * 86)
+        print(f"  HKJC 快照寫入完成 | 模式: {pool_mode} | 階段: {','.join(stages_summary)} | GQL={gql_cnt}, HTML={html_cnt}")
+        print(f"  彩池: {', '.join(pools_summary)}")
+        print(f"  新增: 條件 {len(all_conditions)} 場 | 賠率 {len(all_odds)} 筆 | 投注額 {len(all_turnovers)} 項")
+        print("=" * 86)
+
+        return post_time_map
+
     def scrape_raceday_snapshots(
         self, race_date_input=None, venue_override=None, target_race_nos=None,
-        pool_mode="CORE", stage_override="AUTO"
+        pool_mode="CORE", stage_override="AUTO", watch_mode=False, lead_minutes=4.0
     ):
         hk_today = self._now_hk_dt().strftime("%Y-%m-%d")
         iso_date = self._normalize_date(race_date_input) if race_date_input else hk_today
-        v_override = venue_override.strip().upper() if (venue_override and venue_override.strip().upper() in ("ST", "HV")) else None
         mode = pool_mode.strip().upper() if pool_mode else "CORE"
         if mode not in ("CORE", "ALL"):
             mode = "CORE"
@@ -1102,202 +1312,114 @@ class HKJCOddsSnapshotScraper:
             )
             page = context.new_page()
 
-            venue = v_override
-            if not venue:
-                for cand in ("ST", "HV"):
-                    page.goto(f"{self.base_url}/wp/{iso_date}/{cand}/1", wait_until="domcontentloaded", timeout=20000)
-                    page.wait_for_timeout(1500)
-                    txt = self._clean_text(page.inner_text("body")).upper()
-                    if "RACE 1" in txt and ("WIN" in txt or "PLACE" in txt) and "NO RACE" not in txt:
-                        venue = cand
-                        break
+            venue = self._detect_venue(page, iso_date, venue_override)
             if not venue:
                 print(f"[提示] {iso_date} 並非本地賽馬日 (無 ST 或 HV 賽事)，跳過擷取。")
                 browser.close()
                 return
 
-            print(f"[原生批次擷取] 模式: {mode} | 階段標籤: {stage_ov} | 正在查詢並重放 {iso_date} [{venue}] GraphQL...")
-            captured_jsons, replayed_cnt, fb_last_upd = self._capture_and_replay_all_pools(
-                page, iso_date, venue, pool_mode=mode
-            )
-            detected_races, all_conditions, all_odds, all_turnovers, post_time_map, status_map = self._parse_all_captured_json_tree(
-                captured_jsons, iso_date, venue, pool_mode=mode,
-                target_race_nos=target_race_nos, fallback_last_upd=fb_last_upd, stage_override=stage_ov
+            if not watch_mode:
+                print(f"[單次快照] {iso_date} [{venue}] | 模式: {mode} | 階段: {stage_ov}")
+                self._run_single_capture(
+                    page, iso_date, venue, target_race_nos=target_race_nos,
+                    pool_mode=mode, stage_override=stage_ov
+                )
+                browser.close()
+                return
+
+            # ================= 定時守望觸發模式 (Watchdog Mode) =================
+            print(f"[定時守望模式啟動] 日期: {iso_date} [{venue}] | 目標觸發: 每場開跑前 {lead_minutes} 分鐘 (PRE) + 尾場結束後終盤 (FIN)")
+            post_time_map = self._run_single_capture(
+                page, iso_date, venue, target_race_nos=None,
+                pool_mode=mode, stage_override="AUTO"
             )
 
-            if target_race_nos:
-                race_nos = target_race_nos
-            elif detected_races:
-                race_nos = detected_races
-            else:
-                race_nos = []
-                for r_no in range(1, 12):
-                    page.goto(f"{self.base_url}/wp/{iso_date}/{venue}/{r_no}", wait_until="domcontentloaded", timeout=15000)
-                    page.wait_for_timeout(1000)
-                    txt = self._clean_text(page.inner_text("body")).upper()
-                    if f"RACE {r_no}" in txt and ("WIN" in txt or "PLACE" in txt):
-                        race_nos.append(r_no)
-                    elif r_no >= 8:
+            if not post_time_map:
+                print("[警告] 未能取得各場開跑時間 (post_time)，結束守望模式。")
+                browser.close()
+                return
+
+            hk_tz = timezone(timedelta(hours=8))
+            schedule_plan = []
+            for r_no in sorted(post_time_map.keys()):
+                if target_race_nos and r_no not in target_race_nos:
+                    continue
+                pt_str = post_time_map[r_no]
+                try:
+                    post_dt = datetime.strptime(f"{iso_date} {pt_str}", "%Y-%m-%d %H:%M").replace(tzinfo=hk_tz)
+                    trig_dt = post_dt - timedelta(minutes=float(lead_minutes))
+                    schedule_plan.append((r_no, post_dt, trig_dt))
+                except Exception:
+                    continue
+
+            print("\n[全晚精準觸發時間表 (HKT)]")
+            for r_no, post_dt, trig_dt in schedule_plan:
+                print(f"  - 第 {r_no:02d} 場 | 開跑: {post_dt.strftime('%H:%M')} | 預定擷取 (T-{lead_minutes}m): {trig_dt.strftime('%H:%M:%S')}")
+
+            last_post_dt = max(x[1] for x in schedule_plan)
+            final_trig_dt = last_post_dt + timedelta(minutes=18)
+            print(f"  - 全場終盤 (FIN) | 預定一次過擷取最後賠率: {final_trig_dt.strftime('%H:%M:%S')}\n")
+
+            for r_no, post_dt, trig_dt in schedule_plan:
+                now_dt = self._now_hk_dt()
+                if now_dt > post_dt + timedelta(minutes=5):
+                    print(f"[跳過] 第 {r_no:02d} 場 ({post_dt.strftime('%H:%M')}) 已開跑完畢。")
+                    continue
+
+                wait_sec = (trig_dt - now_dt).total_seconds()
+                if wait_sec > 0:
+                    print(f"[休眠等待] 距離第 {r_no:02d} 場開跑前 {lead_minutes} 分鐘 ({trig_dt.strftime('%H:%M:%S')}) 還有 {int(wait_sec)} 秒...")
+                    while True:
+                        rem = (trig_dt - self._now_hk_dt()).total_seconds()
+                        if rem <= 0:
+                            break
+                        time.sleep(min(rem, 15.0))
+
+                print(f"\n>>> [準時觸發] {self._now_hkt_str()} 正在擷取第 {r_no:02d} 場 (開跑 {post_dt.strftime('%H:%M')}) 臨場快照...")
+                self._run_single_capture(
+                    page, iso_date, venue, target_race_nos=[r_no],
+                    pool_mode=mode, stage_override="PRE"
+                )
+
+            # 等待全晚最後一場結束後一次過擷取全場 FINAL 最後賠率
+            rem_final = (final_trig_dt - self._now_hk_dt()).total_seconds()
+            if rem_final > 0:
+                print(f"\n[等待終盤] 距離全晚賽事結束後最終賠率擷取 ({final_trig_dt.strftime('%H:%M:%S')}) 還有 {int(rem_final)} 秒...")
+                while True:
+                    rem = (final_trig_dt - self._now_hk_dt()).total_seconds()
+                    if rem <= 0:
                         break
+                    time.sleep(min(rem, 20.0))
 
-            print(
-                f"[一次批次結果] 重放 {replayed_cnt} 次查詢 | 覆蓋場次: {race_nos} | "
-                f"已直接取得條件 {len(all_conditions)} 場、賠率 {len(all_odds)} 筆、投注額 {len(all_turnovers)} 項"
+            print(f"\n>>> [終盤定格] {self._now_hkt_str()} 全晚賽事結束，正在一次過擷取全場 FINAL 最後賠率與投注額...")
+            self._run_single_capture(
+                page, iso_date, venue, target_race_nos=target_race_nos,
+                pool_mode=mode, stage_override="FIN"
             )
-
-            existing_cond_ids = {c["race_id"] for c in all_conditions}
-            existing_pool_pairs = {(o["race_id"], o["pool"]) for o in all_odds}
-            existing_to_ids = {t["race_id"] for t in all_turnovers}
-
-            check_single_pages = [
-                ("wp", "pla"),
-                ("wpq", "qin"),
-                ("tri", "tritop" if mode == "CORE" else "tri"),
-                ("tce", "tcetop" if mode == "CORE" else "tce"),
-                ("fct", "fct"),
-                ("ff", "fftop" if mode == "CORE" else "ff"),
-                ("qtt", "qtttop" if mode == "CORE" else "qtt"),
-            ]
-
-            for r_no in race_nos:
-                race_id = f"{iso_date.replace('-', '')}_{venue}_R{r_no:02d}"
-
-                for page_slug, expected_sub in check_single_pages:
-                    need_cond = (page_slug == "wp" and race_id not in existing_cond_ids)
-                    need_odds = ((race_id, expected_sub) not in existing_pool_pairs)
-
-                    if not need_cond and not need_odds:
-                        continue
-
-                    url = f"{self.base_url}/{page_slug}/{iso_date}/{venue}/{r_no}"
-                    sniffed, html, body_text, last_upd = self._visit_page_with_json_sniffer(page, url, wait_ms=1400)
-
-                    if need_cond:
-                        cond_rec = self._parse_race_conditions_html(body_text, iso_date, venue, r_no, last_upd)
-                        all_conditions.append(cond_rec)
-                        existing_cond_ids.add(race_id)
-                        if cond_rec["post_time"]:
-                            post_time_map[r_no] = cond_rec["post_time"]
-
-                    if need_odds:
-                        _, _, extra_odds, extra_to, _, _ = self._parse_all_captured_json_tree(
-                            sniffed, iso_date, venue, pool_mode=mode,
-                            target_race_nos=[r_no], fallback_last_upd=last_upd, stage_override=stage_ov
-                        )
-                        if extra_odds:
-                            all_odds.extend(extra_odds)
-                        else:
-                            extracted = self._extract_odds_from_html(html, page_slug)
-                            now_ts = self._now_hkt_str()
-                            stage, mins = self._compute_stage_and_minutes(
-                                iso_date, post_time_map.get(r_no, ""), status_map.get(r_no, ""), stage_override=stage_ov
-                            )
-                            for sub_pool, comb, c_name, g_mem, val in extracted:
-                                if self._is_pool_allowed(sub_pool, mode):
-                                    all_odds.append({
-                                        "race_id": race_id, "race_date": iso_date, "venue": venue, "race_no": r_no,
-                                        "leg_races": str(r_no),
-                                        "snapshot_stage": stage, "minutes_to_post": mins,
-                                        "pool": sub_pool, "combination": comb, "contestant_name": c_name,
-                                        "group_members": g_mem, "odds_or_value": val,
-                                        "pool_status": "", "sell_status": "",
-                                        "source_type": "HTML_FALLBACK", "last_update": last_upd, "scraped_at_hkt": now_ts
-                                    })
-                        all_turnovers.extend(extra_to)
-                        time.sleep(self.delay_sec)
-
-                if race_id not in existing_to_ids:
-                    to_url = f"{self.base_url}/turnover/{iso_date}/{venue}/{r_no}"
-                    _, to_html, to_text, _ = self._visit_page_with_json_sniffer(page, to_url, wait_ms=1100)
-                    to_upd = self._extract_last_update(to_text) or self._now_hk_short_ts()
-                    to_items = self._extract_turnover_from_html(to_html)
-                    now_ts = self._now_hkt_str()
-                    stage, mins = self._compute_stage_and_minutes(
-                        iso_date, post_time_map.get(r_no, ""), status_map.get(r_no, ""), stage_override=stage_ov
-                    )
-                    for p_name, amt, src_type in to_items:
-                        all_turnovers.append({
-                            "race_id": race_id, "race_date": iso_date, "venue": venue, "race_no": r_no,
-                            "leg_races": str(r_no),
-                            "snapshot_stage": stage, "minutes_to_post": mins,
-                            "pool_code": self._norm_pool_name(p_name, p_name.lower()),
-                            "pool_name": p_name, "turnover_hkd": amt,
-                            "jackpot_hkd": "", "est_dividend_hkd": "",
-                            "sell_status": "", "comingle_status": "",
-                            "source_type": src_type, "last_update": to_upd, "scraped_at_hkt": now_ts
-                        })
-
-            first_r = race_nos[0] if race_nos else 1
-            first_race_id = f"{iso_date.replace('-', '')}_{venue}_R{first_r:02d}"
-            captured_pools_set = {o["pool"] for o in all_odds}
-
-            for sp_pool in ("jkc", "tnc"):
-                if sp_pool not in captured_pools_set:
-                    sp_url = f"{self.base_url}/{sp_pool}/{iso_date}/{venue}/{first_r}"
-                    sp_sniffed, sp_html, sp_text, _ = self._visit_page_with_json_sniffer(page, sp_url, wait_ms=1400)
-                    if "NO INFORMATION" not in sp_text.upper() and "NOT AVAILABLE" not in sp_text.upper():
-                        sp_upd = self._extract_last_update(sp_text) or self._now_hk_short_ts()
-                        _, _, sp_odds, _, _, _ = self._parse_all_captured_json_tree(
-                            sp_sniffed, iso_date, venue, pool_mode=mode,
-                            target_race_nos=[first_r], fallback_last_upd=sp_upd, stage_override=stage_ov
-                        )
-                        if sp_odds:
-                            all_odds.extend(sp_odds)
-                            print(f"  -> 特別彩池 [{sp_pool:<3}] 透過 GraphQL 補抓完成 | Last Update: {sp_upd}")
-                        else:
-                            sp_extracted = self._extract_odds_from_html(sp_html, sp_pool)
-                            now_ts = self._now_hkt_str()
-                            stage, mins = self._compute_stage_and_minutes(
-                                iso_date, post_time_map.get(first_r, ""), status_map.get(first_r, ""), stage_override=stage_ov
-                            )
-                            for sub_pool, comb, c_name, g_mem, val in sp_extracted:
-                                all_odds.append({
-                                    "race_id": first_race_id, "race_date": iso_date, "venue": venue, "race_no": first_r,
-                                    "leg_races": str(first_r),
-                                    "snapshot_stage": stage, "minutes_to_post": mins,
-                                    "pool": sub_pool, "combination": comb, "contestant_name": c_name,
-                                    "group_members": g_mem, "odds_or_value": val,
-                                    "pool_status": "", "sell_status": "",
-                                    "source_type": "HTML_FALLBACK", "last_update": sp_upd, "scraped_at_hkt": now_ts
-                                })
-                            print(f"  -> 特別彩池 [{sp_pool:<3}] 透過 HTML 補抓完成 | Last Update: {sp_upd}")
 
             browser.close()
 
-        self._append_dedup_csv(all_conditions, self.conditions_csv, CONDITION_COLUMNS, ["race_id"])
-        self._append_dedup_csv(all_odds, self.odds_csv, ODDS_COLUMNS, ["race_id", "leg_races", "pool", "combination", "snapshot_stage"])
-        self._append_dedup_csv(all_turnovers, self.turnover_csv, TURNOVER_COLUMNS, ["race_id", "leg_races", "pool_code", "snapshot_stage"])
-
-        batch_gql_cnt = sum(1 for x in all_odds if x.get("source_type") == "BATCH_GRAPHQL")
-        html_cnt = sum(1 for x in all_odds if x.get("source_type") == "HTML_FALLBACK")
-        pools_summary = sorted(list({x["pool"] for x in all_odds}))
-        stages_summary = sorted(list({x["snapshot_stage"] for x in all_odds}))
-
-        print("\n" + "=" * 86)
-        print(f"  HKJC 全彩池快照擷取完成摘要 (模式: {mode} | 階段: {', '.join(stages_summary)})")
-        print("=" * 86)
-        print(f"  - 涵蓋彩池清單     : {', '.join(pools_summary)}")
-        print(f"  - 賠率資料來源分佈 : GraphQL = {batch_gql_cnt} 筆 | HTML 兜底 = {html_cnt} 筆")
-        print(f"  - 賽事條件檔 ({self.conditions_csv}) : +{len(all_conditions)} 場")
-        print(f"  - 全彩池賠率 ({self.odds_csv})       : +{len(all_odds)} 筆")
-        print(f"  - 彩池投注額 ({self.turnover_csv})   : +{len(all_turnovers)} 筆")
-        print("=" * 86)
-
 
 if __name__ == "__main__":
-    date_arg = sys.argv[1].strip() if (len(sys.argv) > 1 and sys.argv[1].strip()) else None
-    venue_arg = sys.argv[2].strip().upper() if (len(sys.argv) > 2 and sys.argv[2].strip() and sys.argv[2].upper() != "AUTO") else None
-    races_arg = None
-    if len(sys.argv) > 3 and sys.argv[3].strip():
-        races_arg = [int(x.strip()) for x in sys.argv[3].split(",") if x.strip().isdigit()]
-    mode_arg = sys.argv[4].strip().upper() if (len(sys.argv) > 4 and sys.argv[4].strip()) else "CORE"
-    stage_arg = sys.argv[5].strip().upper() if (len(sys.argv) > 5 and sys.argv[5].strip()) else "AUTO"
+    parser = argparse.ArgumentParser(description="HKJC All-Pool Odds & Turnover Snapshot Scraper")
+    parser.add_argument("race_date", nargs="?", default="", help="賽馬日期 YYYY-MM-DD (留空為香港今日)")
+    parser.add_argument("venue", nargs="?", default="AUTO", help="馬場 ST / HV / AUTO")
+    parser.add_argument("race_nos", nargs="?", default="", help="指定場次如 1,2,3 (留空為全部)")
+    parser.add_argument("pool_mode", nargs="?", default="CORE", help="CORE 或 ALL")
+    parser.add_argument("stage_override", nargs="?", default="AUTO", help="AUTO / E / PRE / FIN")
+    parser.add_argument("--watch", action="store_true", help="啟用定時守望模式，於每場開跑前指定分鐘數自動觸發")
+    parser.add_argument("--lead-minutes", type=float, default=4.0, help="定時守望模式：開跑前幾分鐘觸發 (預設 4.0)")
 
-    scraper = HKJCOddsSnapshotScraper(headless=True, delay_sec=0.5)
+    args = parser.parse_args()
+    races_list = [int(x.strip()) for x in args.race_nos.split(",") if x.strip().isdigit()] if args.race_nos.strip() else None
+
+    scraper = HKJCOddsSnapshotScraper(headless=True, delay_sec=0.4)
     scraper.scrape_raceday_snapshots(
-        race_date_input=date_arg,
-        venue_override=venue_arg,
-        target_race_nos=races_arg,
-        pool_mode=mode_arg,
-        stage_override=stage_arg
+        race_date_input=args.race_date.strip() or None,
+        venue_override=args.venue,
+        target_race_nos=races_list,
+        pool_mode=args.pool_mode,
+        stage_override=args.stage_override,
+        watch_mode=args.watch,
+        lead_minutes=args.lead_minutes
     )
