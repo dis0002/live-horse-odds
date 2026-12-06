@@ -1,0 +1,100 @@
+name: HKJC All-Pool Odds & Turnover Snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      pool_mode:
+        description: '彩池擷取範圍 (CORE=10大核心彩池 | ALL=全部彩池)'
+        required: false
+        default: 'CORE'
+        type: choice
+        options:
+          - CORE
+          - ALL
+      snapshot_stage:
+        description: '階段標籤 (PROBE=探測賽程, E=早市, PRE=開跑前3分鐘, POST=賽後最終賠率, AUTO=自動)'
+        required: false
+        default: 'AUTO'
+        type: choice
+        options:
+          - AUTO
+          - PROBE
+          - E
+          - PRE
+          - POST
+      race_date:
+        description: '賽馬日期 (YYYY-MM-DD)'
+        required: false
+        default: ''
+      venue:
+        description: '本地馬場 (AUTO, ST, HV)'
+        required: false
+        default: 'AUTO'
+        type: choice
+        options:
+          - AUTO
+          - ST
+          - HV
+      race_nos:
+        description: '指定場次編號 (如 1 或 1,4,8，留空抓全場)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  snapshot-odds:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. 檢出倉庫程式碼與歷史快照
+        uses: actions/checkout@v4
+
+      - name: 2. 設定 Python 3.11 環境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: 3. 安裝 Python 依賴套件
+        run: pip install -r requirements.txt
+
+      - name: 4. 快取並安裝 Playwright Chromium
+        uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+
+      - name: 5. 安裝 Chromium 系統依賴
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            playwright install chromium
+          fi
+          playwright install-deps chromium
+
+      - name: 6. 執行快照擷取並同步回傳至 Google Sheets
+        env:
+          GAS_WEBHOOK_URL: ${{ secrets.GAS_WEBHOOK_URL }}
+          GAS_WEBHOOK_SECRET: ${{ secrets.GAS_WEBHOOK_SECRET }}
+        run: |
+          python -u hkjc_odds_snapshot_scraper.py "${{ github.event.inputs.race_date }}" "${{ github.event.inputs.venue }}" "${{ github.event.inputs.race_nos }}" "${{ github.event.inputs.pool_mode }}" "${{ github.event.inputs.snapshot_stage }}" | tee -a $GITHUB_STEP_SUMMARY
+
+      - name: 7. 自動提交瘦身版快照 CSV 至私人倉庫
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          for f in hkjc_race_conditions.csv hkjc_all_pool_odds.csv hkjc_pool_turnover.csv; do
+            if [ -f "$f" ]; then
+              git add "$f"
+            fi
+          done
+          if ! git diff --staged --quiet; then
+            git pull --rebase origin main || true
+            git commit -m "Snapshot (${{ github.event.inputs.snapshot_stage || 'AUTO' }}) ${{ github.event.inputs.race_date }}"
+            git push
+          fi
