@@ -82,19 +82,22 @@ jobs:
       - name: 3. 安裝 Python 依賴套件
         run: pip install -r requirements.txt
 
-      - name: 4. 快取並安裝 Playwright Chromium
+      - name: 4. 取得已安裝的 Playwright 版本號
+        id: pw-version
+        run: echo "version=$(python -c 'import playwright, importlib.metadata; print(importlib.metadata.version("playwright"))')" >> $GITHUB_OUTPUT
+
+      - name: 5. 快取並安裝 Playwright Chromium
         uses: actions/cache@v4
         id: playwright-cache
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          key: playwright-${{ runner.os }}-${{ steps.pw-version.outputs.version }}
 
-      - name: 5. 安裝 Chromium 系統依賴
+      - name: 6. 安裝 Chromium 瀏覽器與系統依賴
         run: |
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            playwright install chromium
-          fi
+          playwright install chromium
           playwright install-deps chromium
+
 
       - name: 6. 執行全彩池賠率、賽事條件與投注額快照擷取
         run: |
